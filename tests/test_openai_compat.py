@@ -21,6 +21,13 @@ class FakeCompletions:
         self.calls = []
 
     def create(self, *, stream=False, **kwargs):
+        # guard: Anthropic-style kwargs must NEVER reach the wire — a live
+        # server rejects unknown keys (system= leaked here once, unseen by
+        # this fake until it started asserting)
+        assert "system" not in kwargs, "Anthropic kwargs leaked to the wire"
+        for tool in kwargs.get("tools") or []:
+            fn = tool.get("function", {})
+            assert "input_schema" not in fn, "input_schema leaked to the wire"
         self.calls.append(dict(kwargs, stream=stream))
         if stream:
             return iter(self.chunks or [])

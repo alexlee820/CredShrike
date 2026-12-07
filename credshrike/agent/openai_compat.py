@@ -218,7 +218,13 @@ class _MessagesFacade:
         return response_to_anthropic(resp)
 
     def stream(self, **kwargs):
-        return _OpenAIStream(self._completions, kwargs)
+        # the loop passes Anthropic-style kwargs here too — convert BEFORE
+        # building the stream (caught live: system= leaked to the raw SDK)
+        converted = convert_request(
+            kwargs.get("model"), kwargs.get("max_tokens", 4096),
+            kwargs.get("system"), kwargs.get("tools"),
+            kwargs.get("messages"))
+        return _OpenAIStream(self._completions, converted)
 
 
 class _OpenAIStream:
