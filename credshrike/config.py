@@ -141,6 +141,11 @@ DEFAULT_POLICY_DICT: dict[str, Any] = {
     # socks5:// (local DNS) / socks5h:// (DNS at the proxy) / socks4:// /
     # http://[CONNECT], optional user:pass@. Empty = direct connection.
     "socks_proxy": "",
+    # Proxy for the LLM SDK HTTP traffic ONLY (Anthropic/OpenAI API calls)
+    # — independent of socks_proxy, which covers SMB/LDAP/ADWS. http(s)://
+    # works out of the box; socks5:// needs `pip install "httpx[socks]"`.
+    # CLI: --llm-proxy
+    "llm_proxy": "",
     # Enumeration transport: impacket (direct SMB sockets, default) or
     # cs-mcp (through a Cobalt Strike beacon via the official CS MCP
     # server — read-only ls/net view/download templates, beacon-side
@@ -238,6 +243,7 @@ class Policy:
     stream: bool = DEFAULT_POLICY_DICT["stream"]
     prompt_cache: bool = DEFAULT_POLICY_DICT["prompt_cache"]
     socks_proxy: str = DEFAULT_POLICY_DICT["socks_proxy"]
+    llm_proxy: str = DEFAULT_POLICY_DICT["llm_proxy"]
     transport: str = DEFAULT_POLICY_DICT["transport"]
     cs_mcp_url: str = DEFAULT_POLICY_DICT["cs_mcp_url"]
     cs_mcp_token: str = DEFAULT_POLICY_DICT["cs_mcp_token"]

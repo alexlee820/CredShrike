@@ -327,6 +327,7 @@ as a starting point.
 | `cs_beacon` | "" | explicit beacon id, `first` (default), or `affinity` (hostname match, else round-robin) |
 | `cs_deadline_minutes` | 30 | per-execution deadline; a beacon that never checks in surfaces as CSUndelivered |
 | `cs_sleep_boost` | "" | opt-in `"<boost>:<restore>"` e.g. `5 50:60 50` — sleep commands at run arm/disarm, every beacon |
+| `llm_proxy` | "" | proxy for the LLM SDK HTTP traffic ONLY (anthropic + openai protocols); independent of socks_proxy — set both to split traffic both ways. http(s):// native, socks5:// needs `httpx[socks]` |
 | `socks_proxy` | "" | SOCKS/HTTP proxy for SMB/LDAP/ADWS/Kerberos **only** — LLM API calls stay direct (unlike proxychains, which tunnels the whole process). `socks5://` (local DNS) / `socks5h://` (DNS at the proxy) / `socks4://` / `http://`, optional `user:pass@`. Patched modules: `impacket.nmb`, `impacket.ldap.ldap`, `impacket.krb5.kerberosv5`, the vendored ADWS client, the reachability probe |
 | `inventory_cache` | true | Shared inventory cache at `<audit_dir>/.cache/inventory.db` (git-ignored): computers/shares/listings/reads cached across runs; `false` = complete bypass |
 | `cache_ttl_hours` | 24 | Freshness window for listings + metadata-less reads; content rows also validate size + mtime against the parent listing |
@@ -447,6 +448,7 @@ as a starting point.
 | `--transport` | `impacket` (direct SMB) or `cs-mcp` (through a Cobalt Strike beacon via the official CS MCP server) |
 | `--cs-mcp-url` / `--cs-mcp-token` / `--cs-beacon` | cs-mcp endpoint / bearer token / beacon selection (id, first, affinity) |
 | `--cs-sleep-boost` | opt-in `BOOST:RESTORE` sleep commands at run start/end (every beacon) |
+| `--llm-proxy` | proxy for the AI calls only (independent of --socks-proxy; both can be set) |
 | `--socks-proxy` | SOCKS/HTTP proxy for SMB/LDAP/ADWS/Kerberos only — LLM direct (`socks5h://` = DNS at the proxy); shared across smb/domain/agent subcommands |
 | `--resume RUN_DIR` | domain sweeps only: continue an interrupted run (done hosts/shares skipped, stream file verdicts carried over, budget restored). `--resume latest` picks the newest resumable run; `credshrike runs list` shows them all |
 | `--no-cache` / `--refresh` | disable the inventory cache / wipe it before the run |
@@ -485,6 +487,7 @@ up to 20 tries, if it is already taken)
 | API endpoint | Input | e.g., https://api.z.ai/api/anthropic |
 | API key | Password | Leave empty to use env var |
 | SOCKS proxy | Input | `socks5h://127.0.0.1:1080` — SMB/LDAP/ADWS only, LLM direct |
+| LLM proxy | Input | http(s):// or socks5:// — AI calls only |
 | Mask PII / secrets / semantic | Checkboxes | On by default; surrogate domains prefilled (`corp.local` / `corp`) |
 | Read gate | Dropdown + value | none / ai / size |
 | Redact literals | Input | Comma-separated |

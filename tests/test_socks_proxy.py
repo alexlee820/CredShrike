@@ -228,3 +228,54 @@ def test_web_override_sets_policy():
     policy2 = Policy()
     _apply_policy_overrides(policy2, {"socks_proxy": ""})
     assert policy2.socks_proxy == ""
+
+
+# --------------------------------------------------------------------------- #
+# llm_proxy: the SECOND, independent proxy (AI calls only)
+# --------------------------------------------------------------------------- #
+
+def test_llm_proxy_builds_httpx_client_only_when_set():
+    from credshrike.agent.llm_http import build_llm_http_client
+    import httpx
+    assert build_llm_http_client("") is None
+    assert build_llm_http_client(None) is None
+    c = build_llm_http_client("http://proxy:8080")
+    assert isinstance(c, httpx.Client)
+
+
+def test_llm_proxy_socks_without_socksio_exits_with_guidance(monkeypatch):
+    import importlib.util
+    from credshrike.agent.llm_http import build_llm_http_client
+    monkeypatch.setattr(importlib.util, "find_spec",
+                        lambda name: None if name == "socksio" else True)
+    with pytest.raises(SystemExit, match="httpx\[socks\]"):
+        build_llm_http_client("socks5://127.0.0.1:1080")
+
+
+def test_make_client_passes_llm_proxy_to_anthropic(monkeypatch):
+    from credshrike.agent import cli_agent
+    from credshrike.config import Policy
+    captured = {}
+    monkeypatch.setattr("anthropic.Anthropic",
+                        lambda **kw: captured.update(kw) or "CLIENT")
+    policy = Policy()
+    policy.llm_proxy = "http://llmproxy:3128"
+    cli_agent._make_client(policy)
+    assert captured["http_client"] is not None
+    # and without the setting, the SDK builds its own client
+    captured.clear()
+    cli_agent._make_client(Policy())
+    assert "http_client" not in captured
+
+
+def test_build_openai_client_honours_llm_proxy(monkeypatch):
+    from credshrike.agent import openai_compat
+    from types import SimpleNamespace as NS
+    captured = {}
+    monkeypatch.setattr("openai.OpenAI",
+                        lambda **kw: captured.update(kw)
+                        or NS(chat=NS(completions=None)))
+    openai_compat.build_openai_client(
+        NS(api_base_url="http://x/v1", api_key="k",
+           llm_proxy="http://llmproxy:3128"))
+    assert captured["http_client"] is not None

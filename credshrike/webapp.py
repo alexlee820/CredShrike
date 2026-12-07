@@ -46,7 +46,8 @@ def _build_client(params: dict):
         from types import SimpleNamespace as _NS
         from .agent.openai_compat import build_openai_client
         policy = _NS(api_base_url=params.get("api_base_url") or "",
-                     api_key=params.get("api_key") or "")
+                     api_key=params.get("api_key") or "",
+                     llm_proxy=params.get("llm_proxy") or "")
         return build_openai_client(policy)
     from anthropic import Anthropic
     kwargs = {}
@@ -54,6 +55,10 @@ def _build_client(params: dict):
         kwargs["base_url"] = params["api_base_url"]
     if params.get("api_key"):
         kwargs["api_key"] = params["api_key"]
+    from .agent.llm_http import build_llm_http_client
+    http_client = build_llm_http_client(params.get("llm_proxy") or "")
+    if http_client is not None:
+        kwargs["http_client"] = http_client
     return Anthropic(**kwargs)
 
 
@@ -409,6 +414,8 @@ def _apply_policy_overrides(policy: Policy, params: dict) -> None:
         policy.mask_email_domain = params["mask_email_domain"]
     if params.get("api_protocol"):
         policy.api_protocol = params["api_protocol"]
+    if params.get("llm_proxy"):
+        policy.llm_proxy = params["llm_proxy"]
     if params.get("socks_proxy"):
         policy.socks_proxy = params["socks_proxy"]
     if params.get("mask_netbios_domain"):

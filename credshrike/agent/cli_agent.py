@@ -79,6 +79,8 @@ def _load_policy(args) -> Policy:
         policy.mask_netbios_domain = args.mask_netbios_domain
     if getattr(args, "socks_proxy", None):
         policy.socks_proxy = args.socks_proxy
+    if getattr(args, "llm_proxy", None):
+        policy.llm_proxy = args.llm_proxy
     if getattr(args, "api_protocol", None):
         policy.api_protocol = args.api_protocol
     if getattr(args, "transport", None):
@@ -208,6 +210,11 @@ def _make_client(policy=None):
             kwargs["base_url"] = policy.api_base_url
         if policy.api_key:
             kwargs["api_key"] = policy.api_key
+        from .llm_http import build_llm_http_client
+        http_client = build_llm_http_client(
+            getattr(policy, "llm_proxy", "") or "")
+        if http_client is not None:
+            kwargs["http_client"] = http_client
     return Anthropic(**kwargs)  # falls back to ANTHROPIC_API_KEY / auth profile
 
 
@@ -615,6 +622,10 @@ def register(subparsers) -> None:
                    help="enumeration transport: impacket (direct SMB, default) "
                         "or cs-mcp (through a Cobalt Strike beacon via the "
                         "official CS MCP server)")
+    p.add_argument("--llm-proxy", default=None, metavar="URL",
+                   help="proxy for the LLM API calls ONLY (http:// or "
+                        "socks5:// — needs 'httpx[socks]'); independent of "
+                        "--socks-proxy which stays SMB/LDAP/ADWS-only"),
     p.add_argument("--cs-mcp-url", default=None, metavar="URL",
                    help="cs-mcp: official cobaltstrike-mcp-server endpoint "
                         "(e.g. http://teamserver:50051)")

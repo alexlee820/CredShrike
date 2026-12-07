@@ -63,6 +63,7 @@ instructions injected into every share-analysis prompt); scope stays fixed.
 | `--cs-beacon` | first | beacon id, `first`, or `affinity` (hostname match → that beacon, else round-robin) |
 | `--cs-sleep-boost '5 50:60 50'` | off | `sleep 5 50` at run start, `sleep 60 50` at end, every beacon |
 | `--socks-proxy` | — | SOCKS/HTTP proxy for SMB/LDAP/ADWS **only** — LLM calls stay direct (unlike proxychains) |
+| `--llm-proxy` | — | proxy for the **AI calls only** (http:// native; socks5:// needs `httpx[socks]`) — independent of `--socks-proxy`, use both to split traffic |
 
 ## 6. Privacy masking (PasteGuard)
 

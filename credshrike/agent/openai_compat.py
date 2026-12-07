@@ -329,4 +329,9 @@ def build_openai_client(policy) -> OpenAICompatClient:
         kwargs["base_url"] = policy.api_base_url
     if getattr(policy, "api_key", ""):
         kwargs["api_key"] = policy.api_key
+    from .llm_http import build_llm_http_client
+    http_client = build_llm_http_client(
+        getattr(policy, "llm_proxy", "") or "")
+    if http_client is not None:
+        kwargs["http_client"] = http_client
     return OpenAICompatClient(OpenAI(**kwargs))

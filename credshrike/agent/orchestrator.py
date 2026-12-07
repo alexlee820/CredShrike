@@ -1155,6 +1155,8 @@ def _print_config_banner(credential: Credential, policy: Policy, dc: str,
     echo(f" Model      : {policy.model} @ {policy.api_base_url or 'api.anthropic.com'}")
     if getattr(policy, "socks_proxy", ""):
         echo(f" SOCKS      : {policy.socks_proxy} (SMB/LDAP/ADWS only — LLM direct)")
+    if getattr(policy, "llm_proxy", ""):
+        echo(f" LLM proxy  : {policy.llm_proxy} (AI calls only — SMB direct)")
     if getattr(policy, "transport", "impacket") == "cs-mcp":
         echo(f" Transport  : Cobalt Strike via official MCP "
              f"({getattr(policy, 'cs_mcp_url', '')}, beacon "
