@@ -34,3 +34,6 @@ Thumbs.db
 inventory.db*
 runs/**/run.json
 runs/**/state/
+
+# Operator session memory — compacted conversation context, never commit
+SESSION_MEMORY.md
