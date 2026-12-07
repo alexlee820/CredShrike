@@ -372,6 +372,7 @@ as a starting point.
 | `model` | "claude-opus-5" | Model ID (env `SMBENUM_MODEL` overrides) |
 | `max_tokens` | 16000 | Per response |
 | `api_base_url` | "" | Anthropic-compatible endpoint (GLM, DeepSeek, proxy) |
+| `api_protocol` | "anthropic" | `openai` = chat-completions wire protocol via the adapter (Ollama/vLLM/LM Studio/OpenRouter/OpenAI); streaming works, `thinking` dropped, no cache_control sent |
 | `api_key` | "" | API key (empty = `ANTHROPIC_API_KEY` env) |
 | `thinking_mode` | "adaptive" | `adaptive` or `off`; auto-set to `off` when `api_base_url` is set |
 
@@ -423,6 +424,7 @@ as a starting point.
 | `--redact-pattern` | Regex (repeatable); group = masked portion |
 | `--scan-patterns` | YAML file of custom regex patterns |
 | `--context-limit` | Model's context window in tokens |
+| `--api-protocol` | `anthropic` (Messages API, default) or `openai` (chat.completions adapter — base_url should include /v1) |
 | `--api-base-url` | Anthropic-compatible endpoint |
 | `--api-key` | API key for the endpoint |
 | `--thinking` | `adaptive` / `off` |
@@ -479,6 +481,7 @@ up to 20 tries, if it is already taken)
 | Username | Input | sAMAccountName |
 | Domain | Input | FQDN |
 | Model | Input | e.g., glm-5.3 |
+| API protocol | Dropdown | anthropic (default) / openai |
 | API endpoint | Input | e.g., https://api.z.ai/api/anthropic |
 | API key | Password | Leave empty to use env var |
 | SOCKS proxy | Input | `socks5h://127.0.0.1:1080` — SMB/LDAP/ADWS only, LLM direct |

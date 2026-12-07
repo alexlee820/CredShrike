@@ -39,8 +39,15 @@ _client_factory = None
 
 
 def _build_client(params: dict):
-    """Anthropic SDK client, optionally pointed at an Anthropic-compatible
-    endpoint (GLM / DeepSeek / ...) via base_url + api_key from the form."""
+    """LLM client for a run. api_protocol=openai wraps an OpenAI-compatible
+    endpoint in the Anthropic-surface adapter; otherwise the Anthropic SDK
+    (optionally pointed at an Anthropic-compatible endpoint via base_url)."""
+    if params.get("api_protocol") == "openai":
+        from types import SimpleNamespace as _NS
+        from .agent.openai_compat import build_openai_client
+        policy = _NS(api_base_url=params.get("api_base_url") or "",
+                     api_key=params.get("api_key") or "")
+        return build_openai_client(policy)
     from anthropic import Anthropic
     kwargs = {}
     if params.get("api_base_url"):
@@ -400,6 +407,8 @@ def _apply_policy_overrides(policy: Policy, params: dict) -> None:
         policy.mask_surrogate_style = params["surrogate_style"]
     if params.get("mask_email_domain"):
         policy.mask_email_domain = params["mask_email_domain"]
+    if params.get("api_protocol"):
+        policy.api_protocol = params["api_protocol"]
     if params.get("socks_proxy"):
         policy.socks_proxy = params["socks_proxy"]
     if params.get("mask_netbios_domain"):

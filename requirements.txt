@@ -16,6 +16,7 @@ PySocks>=1.7               # --socks-proxy: SMB/LDAP/ADWS via SOCKS, LLM direct
 
 # --- core: LLM agent + local web UI ---------------------------------------
 anthropic>=0.100           # also used against Anthropic-compatible endpoints
+openai>=1.40                # optional: --api-protocol openai (chat.completions)
 Flask>=2.3                 # `credshrike ui`
 
 # --- PII/secret masking: optional validators ------------------------------

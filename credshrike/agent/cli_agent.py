@@ -79,6 +79,8 @@ def _load_policy(args) -> Policy:
         policy.mask_netbios_domain = args.mask_netbios_domain
     if getattr(args, "socks_proxy", None):
         policy.socks_proxy = args.socks_proxy
+    if getattr(args, "api_protocol", None):
+        policy.api_protocol = args.api_protocol
     if getattr(args, "transport", None):
         policy.transport = args.transport
     if getattr(args, "cs_mcp_url", None):
@@ -193,6 +195,9 @@ def _emit_html_report(loop, session, policy, audit, client, report_md: str) -> s
 
 
 def _make_client(policy=None):
+    if policy is not None and getattr(policy, "api_protocol", "anthropic") == "openai":
+        from .openai_compat import build_openai_client
+        return build_openai_client(policy)
     try:
         from anthropic import Anthropic
     except ImportError as exc:
@@ -561,6 +566,10 @@ def register(subparsers) -> None:
                         "Default: .rar,.7z,.zip,.exe,.msi,.dll — pass "
                         "'none' to read everything. Example: "
                         "--skip-exts '.rar,.iso,vhdx,.vmdk'")
+    p.add_argument("--api-protocol", choices=["anthropic", "openai"], default=None,
+                   help="LLM wire protocol: anthropic Messages API (default) or "
+                        "openai chat.completions (Ollama/vLLM/LM Studio/"
+                        "OpenRouter/OpenAI — base_url should include /v1)")
     p.add_argument("--api-base-url", default=None,
                    help="Anthropic-compatible endpoint override, e.g. "
                         "https://api.deepseek.com/anthropic or the GLM /api/anthropic URL "

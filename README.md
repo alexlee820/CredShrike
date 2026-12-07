@@ -186,6 +186,26 @@ regex scans relay files, the AI judges hits / reads data files / checks
 exposure. For LLM-only detection use host/domain + stream +
 `--analysis-triage`.
 
+### OpenAI-Compatible Endpoints
+
+`--api-protocol openai` speaks the OpenAI chat-completions wire protocol
+instead of the Anthropic Messages API — Ollama, vLLM, LM Studio,
+OpenRouter, OpenAI itself, or any `/v1/chat/completions` endpoint:
+
+```bash
+# local model via Ollama (full opsec: nothing leaves the box)
+credshrike agent --preset host --host FILE01.hackaday.lab ...     --api-protocol openai --api-base-url http://localhost:11434/v1     --model qwen3:14b --api-key ollama
+```
+
+An adapter (`credshrike/agent/openai_compat.py`) converts both directions —
+tools, tool_calls, tool results, stop reasons, usage — so the agent loop,
+executor, masking, triage and reports behave identically. Streaming works
+(deltas are re-emitted as the loop's live echo); `thinking` is an
+Anthropic-only parameter and is dropped rather than sent; prompt caching
+is automatic server-side on providers that support it (no `cache_control`
+is sent). The web UI has an **API protocol** dropdown next to the
+endpoint field. Needs `pip install "credshrike[openai]"`.
+
 ### Web UI
 
 ```bash

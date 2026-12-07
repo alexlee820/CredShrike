@@ -40,6 +40,10 @@ DEFAULT_POLICY_DICT: dict[str, Any] = {
     "max_total_read_bytes": 10 * 1024 * 1024,
     "wall_clock_seconds": 1800,
     "allowed_hosts": [],                # empty = whatever the CLI passes explicitly
+    # LLM wire protocol: anthropic (Messages API, default) or openai
+    # (chat.completions — Ollama/vLLM/LM Studio/OpenRouter/OpenAI; base_url
+    # should include /v1). CLI: --api-protocol
+    "api_protocol": "anthropic",
     "model": "claude-opus-5",
     "max_tokens": 16000,
     # --- read gate: flag-but-don't-read modes for smb_read_file -----------
@@ -230,6 +234,7 @@ class Policy:
     read_threads: int = DEFAULT_POLICY_DICT["read_threads"]
     dump_skip_exts: list[str] = field(default_factory=lambda: list(DEFAULT_POLICY_DICT["dump_skip_exts"]))
     debug: bool = DEFAULT_POLICY_DICT["debug"]
+    api_protocol: str = DEFAULT_POLICY_DICT["api_protocol"]
     stream: bool = DEFAULT_POLICY_DICT["stream"]
     prompt_cache: bool = DEFAULT_POLICY_DICT["prompt_cache"]
     socks_proxy: str = DEFAULT_POLICY_DICT["socks_proxy"]

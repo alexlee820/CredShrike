@@ -26,6 +26,8 @@ pii = ["phonenumbers>=8.13", "python-stdnum>=1.20"]
 semantic = ["gliner>=0.2.27,<0.3"]
 # cs-mcp transport — MCP client for the official cobaltstrike-mcp-server
 mcp = ["mcp>=1.2"]
+# openai wire protocol (--api-protocol openai): Ollama/vLLM/OpenRouter/...
+openai = ["openai>=1.40"]
 
 [project.scripts]
 credshrike = "credshrike.cli:main"

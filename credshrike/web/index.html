@@ -149,7 +149,12 @@
       <div class="field"><label>Model</label><input id="model" placeholder="claude-opus-5"/></div>
       <div class="field"><label>Username</label><input id="username" placeholder="svc-scan"/></div>
       <div class="field"><label>Domain</label><input id="domain" placeholder="corp.local"/></div>
-      <div class="field"><label>API endpoint (optional — Anthropic-compatible)</label>
+      <div class="field"><label>API protocol</label>
+        <select id="apiProtocol">
+          <option value="anthropic" selected>anthropic — Messages API (default)</option>
+          <option value="openai">openai — /v1/chat/completions (Ollama/vLLM/…)</option>
+        </select></div>
+      <div class="field"><label>API endpoint (optional)</label>
         <input id="apiBaseUrl" placeholder="https://api.deepseek.com/anthropic"/></div>
       <div class="field"><label>API key (optional — else ANTHROPIC_API_KEY)</label>
         <input id="apiKey" type="password" placeholder="sk-..."/></div>
@@ -411,6 +416,7 @@ $('startBtn').onclick = async () => {
     redact: $('redact').value.trim(),
     redact_patterns: $('redactPatterns').value.split('\n').map(s => s.trim()).filter(Boolean),
     model: $('model').value.trim(),
+    api_protocol: $('apiProtocol').value,
     api_base_url: $('apiBaseUrl').value.trim(),
     api_key: $('apiKey').value.trim(),
     socks_proxy: $('socksProxy').value.trim(),
