@@ -484,7 +484,8 @@ never means "silently vanished".
 
 ## Full Documentation
 
-See [`docs/REFERENCE.md`](docs/REFERENCE.md) for:
+See [`FEATURES.md`](FEATURES.md) for a one-file map of every feature and
+switch, and [`docs/REFERENCE.md`](docs/REFERENCE.md) for:
 - Complete configuration reference (all policy YAML keys)
 - Detailed workflow for each preset
 - CLI flags and web UI settings
