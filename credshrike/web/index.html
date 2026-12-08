@@ -283,7 +283,7 @@
     </details>
 
     <details>
-      <summary>limits &amp; budgets (advanced — empty = policy default)</summary>
+      <summary>limits &amp; budgets (advanced — budgets default OFF for domain/host sweeps; empty = off / policy default)</summary>
       <div class="grid2" style="margin-top:10px">
         <div class="field full"><label>Policy YAML path (optional)</label>
           <input id="policyPath" placeholder="policy.yaml"/></div>
@@ -298,11 +298,11 @@
         <div class="field"><label>Dump depth (dirs)</label>
           <input id="dumpDepth" type="number" placeholder="6"/></div>
         <div class="field"><label>Total read per run (MiB)</label>
-          <input id="maxReadMiB" type="number" placeholder="10"/></div>
+          <input id="maxReadMiB" type="number" placeholder="off for domain/host sweeps"/></div>
         <div class="field"><label>Max tool calls per run</label>
-          <input id="maxToolCalls" type="number" placeholder="100"/></div>
+          <input id="maxToolCalls" type="number" placeholder="off for sweeps; 100 agent-driven"/></div>
         <div class="field"><label>Wall clock (seconds)</label>
-          <input id="wallClock" type="number" placeholder="1800"/></div>
+          <input id="wallClock" type="number" placeholder="off for sweeps; 1800 agent-driven"/></div>
         <div class="field"><label>Max directory entries</label>
           <input id="maxEntries" type="number" placeholder="500"/></div>
         <div class="field"><label>Scan: max files</label>

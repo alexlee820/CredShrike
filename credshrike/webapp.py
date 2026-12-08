@@ -189,13 +189,15 @@ def _execute_run(state: RunState) -> None:
             params.get("preset") or ("" if params.get("goal") else DOMAIN_PRESET))
 
         # deterministic sweeps (domain/host): budget caps default OFF —
-        # the read scope was the operator's choice, not the model's
+        # the read scope was the operator's choice, not the model's.
+        # Keys match the limits&budgets form fields (max_total_read_bytes /
+        # wall_clock_seconds in policy units) so an explicit value WINS.
         if effective_preset in ("domain", "host"):
             if not params.get("max_tool_calls"):
                 policy.max_tool_calls = 0
-            if not params.get("read_budget_mb"):
+            if not params.get("max_total_read_bytes"):
                 policy.max_total_read_bytes = 0
-            if not params.get("wall_clock_minutes"):
+            if not params.get("wall_clock_seconds"):
                 policy.wall_clock_seconds = 0
 
         # 'host' preset with specific host(s) → orchestrator scoped to those hosts

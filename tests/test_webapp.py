@@ -544,3 +544,54 @@ def test_ui_script_parses(tmp_path):
                                 capture_output=True, text=True)
         assert result.returncode == 0, \
             f"script #{i} does not parse: {result.stderr[:400]}"
+
+
+def test_web_budget_default_off_but_explicit_value_wins(client, monkeypatch):
+    """domain/host web runs: budgets off when the fields are empty, and a
+    filled limits&budgets field (policy-unit keys the form actually sends)
+    is honored — not silently zeroed."""
+    import credshrike.webapp as webapp_mod
+    from credshrike.config import Policy
+    from credshrike.agent.orchestrator import run_domain_sweep
+    from types import SimpleNamespace as NS
+    import credshrike.agent.orchestrator as orch
+    from test_agent import FakeSMB
+    from credshrike.domain.base import ComputerRecord
+    import credshrike.agent.session as session_mod
+
+    monkeypatch.setattr(session_mod.AgentSession, "smb",
+                        lambda self, host: FakeSMB())
+    monkeypatch.setattr(orch, "_resolve_computers",
+                        lambda *a, **k: [ComputerRecord(cn="WS01",
+                                                        dns_name="ws01.corp.local")])
+    monkeypatch.setattr(orch, "_port_open", lambda host, port=445, timeout=3: True)
+
+    class Ok:
+        def create(self, **kw):
+            return NS(stop_reason="end_turn", content=[NS(type="text", text="ok")])
+    monkeypatch.setattr(webapp, "_client_factory", lambda: NS(messages=Ok()))
+
+    captured = {}
+    real = run_domain_sweep
+
+    def spy(**kw):
+        captured.update(cap=kw["policy"].max_total_read_bytes,
+                        clock=kw["policy"].wall_clock_seconds,
+                        calls=kw["policy"].max_tool_calls)
+        return real(**kw)
+    monkeypatch.setattr(orch, "run_domain_sweep", spy)
+
+    # empty fields → off
+    run_id = client.post("/api/runs", json=_params(preset="full-domain", goal="",
+                                                   dc="dc01")).get_json()["id"]
+    _wait_status(client, run_id, {"done", "error"}, timeout=15)
+    assert (captured["cap"], captured["clock"], captured["calls"]) == (0, 0, 0)
+
+    # filled field (the key the form sends) wins
+    run_id = client.post("/api/runs", json=_params(
+        preset="full-domain", goal="", dc="dc01",
+        max_total_read_bytes=52428800, wall_clock_seconds=7200,
+        max_tool_calls=500)).get_json()["id"]
+    _wait_status(client, run_id, {"done", "error"}, timeout=15)
+    assert captured["cap"] == 52428800
+    assert captured["clock"] == 7200 and captured["calls"] == 500
