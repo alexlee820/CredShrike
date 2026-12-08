@@ -245,6 +245,21 @@ def normalize_preset(name):
     return PRESET_ALIASES.get(name, name)
 
 
+def _apply_sweep_budget_defaults(policy, preset, args) -> None:
+    """Deterministic sweeps (domain/host) read what the OPERATOR scoped —
+    the read decision is code-side, so the runaway-LLM budgets default OFF.
+    Agent-driven presets (custom goal, regex-sweep) keep the caps; any
+    explicit budget flag overrides in both directions."""
+    if preset not in ("domain", "host"):
+        return
+    if getattr(args, "max_tool_calls", None) is None:
+        policy.max_tool_calls = 0
+    if getattr(args, "read_budget_mb", None) is None:
+        policy.max_total_read_bytes = 0
+    if getattr(args, "wall_clock_minutes", None) is None:
+        policy.wall_clock_seconds = 0
+
+
 def _resolve_preset(args) -> Optional[str]:
     """Effective preset: explicit wins; bare invocation (no preset, no goal,
     not REPL) defaults to the domain-wide fan-out sweep."""
@@ -300,6 +315,10 @@ def _cmd_agent_dispatch(args, credential, policy, concurrency, preset) -> None:
     # domain: per-computer fan-out with orchestrator
     if getattr(args, "resume", None) and preset != DOMAIN_PRESET:
         raise SystemExit("error: --resume applies to domain-sweep runs only")
+
+    # deterministic sweeps: budget caps default OFF (0 = unlimited) — the
+    # operator already scoped the read; caps are the agent-driven rail
+    _apply_sweep_budget_defaults(policy, preset, args)
 
     # for the canned sweeps the goal is NOT the task (the sweep is
     # deterministic) — it becomes the operator FOCUS injected into every

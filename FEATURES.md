@@ -96,7 +96,7 @@ restored findings get the 🔒 PasteGuard badge.
 | `--redact` / `--redact-pattern` | literal/regex masking before the LLM |
 | `--scan-patterns` | custom regexes for regex-sweep |
 | `--skip-exts` | extensions to skip entirely |
-| budgets | `--max-tool-calls` (100), `--read-budget-mb` (10), `--wall-clock-minutes` (30) — global caps across the sweep; the skip line names which one blew |
+| budgets | **OFF by default for `domain`/`host` sweeps** (the operator scoped the read; banner shows `OFF (deterministic sweep)`). Agent-driven presets keep 100 calls / 10 MiB / 30 min; any `--max-tool-calls`/`--read-budget-mb`/`--wall-clock-minutes` overrides; the skip line names which one blew |
 | audit | every tool call → redacted JSONL |
 
 ## 9. Commands

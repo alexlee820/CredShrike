@@ -94,7 +94,8 @@ def scan_share(session, share: str, path: str = "", *, depth: int = 3,
             if tier is None:
                 stats["files_skipped_notier"] += 1
                 continue
-            if stats["bytes_scanned"] >= max_total_bytes:
+            if max_total_bytes is not None and \
+                    stats["bytes_scanned"] >= max_total_bytes:
                 truncated, stop_reason = True, f"max_total_bytes={max_total_bytes} reached"
                 queue.clear()
                 break
@@ -197,7 +198,8 @@ def dump_share(session, share: str, path: str = "", *, depth: int = 6,
                 truncated, stop_reason = True, f"max_files={max_files} reached"
                 queue.clear()
                 break
-            if stats["bytes_read"] >= max_total_bytes:
+            if max_total_bytes is not None and \
+                    stats["bytes_read"] >= max_total_bytes:
                 truncated, stop_reason = True, "byte budget reached"
                 queue.clear()
                 break

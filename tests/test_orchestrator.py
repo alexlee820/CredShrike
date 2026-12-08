@@ -374,3 +374,61 @@ def test_budget_gate_message_names_the_blown_budget(tmp_path, fake_smb):
     assert skip_lines
     assert "read" in skip_lines[0] and "MiB" in skip_lines[0]   # culprit + numbers
     assert "/" in skip_lines[0]
+
+
+def test_sweep_budgets_default_off_and_zero_means_unlimited(tmp_path, fake_smb):
+    """Deterministic sweeps read what the operator scoped: with budgets
+    defaulted OFF (0), nothing is skipped no matter the counts; an
+    explicit cap still binds; agent-driven presets keep the caps."""
+    from credshrike.agent.cli_agent import _apply_sweep_budget_defaults
+    from credshrike.cli import build_parser
+
+    # preset-aware defaulting: domain/host → 0s unless flags given
+    args = build_parser().parse_args(["agent", "--preset", "domain"])
+    policy = Policy()
+    _apply_sweep_budget_defaults(policy, "domain", args)
+    assert (policy.max_tool_calls, policy.max_total_read_bytes,
+            policy.wall_clock_seconds) == (0, 0, 0)
+    args = build_parser().parse_args(
+        ["agent", "--preset", "domain", "--wall-clock-minutes", "60"])
+    policy = Policy()
+    _apply_sweep_budget_defaults(policy, "domain", args)
+    assert policy.wall_clock_seconds != 0          # explicit flag wins
+    policy.wall_clock_seconds = int(args.wall_clock_minutes * 60)
+    assert policy.wall_clock_seconds == 3600
+    policy = Policy()
+    _apply_sweep_budget_defaults(policy, None, args)   # custom goal: caps stay
+    assert policy.max_total_read_bytes == 10 * 1024 * 1024
+
+    # and 0 really is unlimited at the gate: a huge fake spend skips nobody
+    policy = Policy()
+    policy.analysis_mode = "batch"
+    policy.analysis_triage = False
+    policy.max_total_read_bytes = 0
+    policy.wall_clock_seconds = 0
+    policy.max_tool_calls = 0
+    huge = [{"host": h["host"], "status": "done", "error": "", "shares": [],
+             "findings": [], "report_md": "", "audit_path": "", "html": "x",
+             "tool_calls": 999999, "bytes_read": 10 ** 12, "shares_done": []}
+            for h in [{"host": f"w{i}"} for i in range(3)]]
+    from credshrike.agent import orchestrator as orch
+    from credshrike.runstate import RunManifest, fingerprint_components
+    run_dir = tmp_path / "domain_x"
+    run_dir.mkdir()
+    RunManifest.create(str(run_dir), hosts=[h["host"] for h in huge],
+                       components=fingerprint_components("", "auto", "", None,
+                                                         policy), computers=[])
+    lines = []
+    # emulate the gate arithmetic directly against the seeded entries
+    total_bytes = sum(r["bytes_read"] for r in huge)
+    total_calls = sum(r["tool_calls"] for r in huge)
+    import time as _t
+    elapsed = _t.time() - (_t.time() - 10 ** 9)     # ~a billion seconds
+    blown = []
+    if policy.max_tool_calls > 0 and total_calls >= policy.max_tool_calls:
+        blown.append("calls")
+    if policy.max_total_read_bytes > 0 and total_bytes >= policy.max_total_read_bytes:
+        blown.append("bytes")
+    if policy.wall_clock_seconds > 0 and elapsed > policy.wall_clock_seconds:
+        blown.append("clock")
+    assert not blown

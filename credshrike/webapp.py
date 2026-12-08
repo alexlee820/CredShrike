@@ -188,6 +188,16 @@ def _execute_run(state: RunState) -> None:
         effective_preset = normalize_preset(
             params.get("preset") or ("" if params.get("goal") else DOMAIN_PRESET))
 
+        # deterministic sweeps (domain/host): budget caps default OFF —
+        # the read scope was the operator's choice, not the model's
+        if effective_preset in ("domain", "host"):
+            if not params.get("max_tool_calls"):
+                policy.max_tool_calls = 0
+            if not params.get("read_budget_mb"):
+                policy.max_total_read_bytes = 0
+            if not params.get("wall_clock_minutes"):
+                policy.wall_clock_seconds = 0
+
         # 'host' preset with specific host(s) → orchestrator scoped to those hosts
         # (gets parallel dump + config banner, same as the domain sweep)
         if effective_preset == HOST_PRESET and params.get("host"):

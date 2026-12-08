@@ -363,7 +363,7 @@ cache too.
 | **Capability** | Read-only by construction — no write/delete/execute handler exists |
 | **Scope** | Host allowlist from `--host` — calls to other hosts refused |
 | **Bounds** | Per-call caps (256 KiB reads, 500 entries, 8K result chars) |
-| **Budgets** | Per-run limits (100 tool calls, 10 MiB read, 30 min wall clock) |
+| **Budgets** | Runaway-model rail for agent-driven presets (100 calls / 10 MiB / 30 min); deterministic `domain`/`host` sweeps run budget-free — the operator scoped the read. `--max-tool-calls`/`--read-budget-mb`/`--wall-clock-minutes` override in both directions (0 = unlimited) |
 | **Read gate** | `--read-gate size` flags oversize files instead of reading them |
 | **Redaction** | `--redact 'codename,IP'` masks values BEFORE they reach the LLM |
 | **PII/secrets masking** | `--mask-pii --mask-secrets` — PasteGuard-style pseudonyms/placeholders, restored in the report |

@@ -418,8 +418,10 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
             for f in batch:
                 path = f["path"]
                 with budget_lock:
-                    left = policy.max_total_read_bytes - session.budget.bytes_read
-                if left <= 0:
+                    left = (policy.max_total_read_bytes
+                            - session.budget.bytes_read
+                            if policy.max_total_read_bytes > 0 else None)
+                if left is not None and left <= 0:
                     ledger.budget_skipped.append(path)
                     continue
                 try:

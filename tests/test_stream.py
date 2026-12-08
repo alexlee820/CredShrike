@@ -192,7 +192,8 @@ def test_stream_share_end_to_end(session, tmp_path):
 def test_stream_budget_exhaustion_marks_files(session):
     client, state = _fake_client({})
     policy = session.policy
-    policy.max_total_read_bytes = 0                 # everything is over budget
+    policy.max_total_read_bytes = 1                 # everything is over budget
+    # (0 now means UNLIMITED — sweeps run limit-free by default)
     result = analyze_share_streaming(
         credential=session.credential, policy=policy, audit=session.audit,
         session=session, host="fs01", share_name="IT",

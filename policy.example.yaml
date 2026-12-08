@@ -39,6 +39,10 @@ policy:
   result_char_cap: 8192         # per tool_result fed back to the model
 
   # per-run budgets (exhaustion -> model is asked to summarize and stop)
+  # Budget caps are the runaway-LLM rail for agent-driven presets (custom
+  # goal, regex-sweep). Deterministic domain/host sweeps run budget-FREE:
+  # unless you set these or pass --max-tool-calls/--read-budget-mb/
+  # --wall-clock-minutes, the CLI/web zero them (0 = unlimited).
   max_tool_calls: 100
   max_total_read_bytes: 10485760  # 10 MiB
   wall_clock_seconds: 1800

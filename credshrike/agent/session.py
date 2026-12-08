@@ -43,14 +43,19 @@ class Budget:
 
     @property
     def exhausted(self) -> bool:
-        return (self.tool_calls >= self.max_tool_calls
-                or self.bytes_read >= self.max_total_read_bytes
-                or (time.monotonic() - self.started) > self.wall_clock_seconds)
+        # 0/negative = unlimited (deterministic sweeps run limit-free; the
+        # caps are a runaway-LLM rail for agent-driven presets)
+        return ((self.max_tool_calls > 0
+                 and self.tool_calls >= self.max_tool_calls)
+                or (self.max_total_read_bytes > 0
+                    and self.bytes_read >= self.max_total_read_bytes)
+                or (self.wall_clock_seconds > 0
+                    and (time.monotonic() - self.started) > self.wall_clock_seconds))
 
     def why(self) -> Optional[str]:
-        if self.tool_calls >= self.max_tool_calls:
+        if self.max_tool_calls > 0 and self.tool_calls >= self.max_tool_calls:
             return f"tool-call budget exhausted ({self.max_tool_calls} calls)"
-        if self.bytes_read >= self.max_total_read_bytes:
+        if self.max_total_read_bytes > 0 and                 self.bytes_read >= self.max_total_read_bytes:
             return f"byte budget exhausted ({self.max_total_read_bytes} bytes read)"
         if (time.monotonic() - self.started) > self.wall_clock_seconds:
             return f"time budget exhausted ({self.wall_clock_seconds}s)"

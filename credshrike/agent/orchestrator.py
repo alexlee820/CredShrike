@@ -99,7 +99,8 @@ def _render_dump_for_goal(session, host: str, policy: Policy, echo) -> tuple[str
 
     char_budget = int((policy.context_token_limit or 133000) * 3) \
         if policy.context_token_limit else _DEFAULT_GOAL_CHAR_BUDGET
-    bytes_left = policy.max_total_read_bytes - session.budget.bytes_read
+    bytes_left = (policy.max_total_read_bytes - session.budget.bytes_read
+                  if policy.max_total_read_bytes > 0 else None)
     chunks: list[str] = []
     notes: list[str] = []
     dump_stats = {"dirs_walked": 0, "files_seen": 0, "files_dumped": 0,
@@ -111,12 +112,14 @@ def _render_dump_for_goal(session, host: str, policy: Policy, echo) -> tuple[str
             per_file_bytes=policy.dump_per_file_bytes,
             page_chars=char_budget,           # single page: take everything
             max_files=policy.dump_max_files,
-            max_total_bytes=max(0, bytes_left),
+            max_total_bytes=(None if bytes_left is None
+                             else max(0, bytes_left)),
             on_event=lambda kind, data: echo(f"  ⋮ {kind} {data.get('path', '')}"
                                              if isinstance(data, dict) else ""),
         )
         session.budget.bytes_read += int(result["stats"]["bytes_read"])
-        bytes_left -= int(result["stats"]["bytes_read"])
+        if bytes_left is not None:
+            bytes_left -= int(result["stats"]["bytes_read"])
         for key in dump_stats:
             dump_stats[key] += int(result["stats"].get(key, 0))
         chunks.append(f"=== SHARE {share['name']} "
@@ -368,7 +371,8 @@ def _dump_single_share(session, host: str, share_name: str,
         _close_pool(smb_pool, session)
         return [], stats, skipped_files
 
-    bytes_left = policy.max_total_read_bytes - session.budget.bytes_read
+    bytes_left = (policy.max_total_read_bytes - session.budget.bytes_read
+                  if policy.max_total_read_bytes > 0 else None)
     per_file = policy.dump_per_file_bytes
 
     # Phase 2: read all files in parallel (uses the shared pool from above)
@@ -1193,7 +1197,14 @@ def _print_config_banner(credential: Credential, policy: Policy, dc: str,
         echo(" Masking    : off")
     echo(f" Context    : {policy.context_token_limit or 'off'}" +
          (f" (compact at {int(policy.compact_at_ratio * 100)}%)" if policy.context_token_limit else ""))
-    echo(f" Budget     : {policy.max_tool_calls} calls / {policy.max_total_read_bytes // 1048576} MiB / {policy.wall_clock_seconds}s")
+    budget_bits = []
+    if policy.max_tool_calls > 0:
+        budget_bits.append(f"{policy.max_tool_calls} calls")
+    if policy.max_total_read_bytes > 0:
+        budget_bits.append(f"{policy.max_total_read_bytes // 1048576} MiB")
+    if policy.wall_clock_seconds > 0:
+        budget_bits.append(f"{policy.wall_clock_seconds // 60} min")
+    echo(f" Budget     : {' / '.join(budget_bits) if budget_bits else 'OFF (deterministic sweep)'}")
     echo(f" Streaming  : {'SSE (live output, auto-fallback)' if policy.stream else 'off'}")
     echo(f" Prompt cache: {'on (auto-fallback)' if policy.prompt_cache else 'off'}")
     if _effective_analysis_mode(policy) == "stream":
@@ -1342,12 +1353,13 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
         total_calls = sum(r["tool_calls"] for r in results)
         elapsed = time.time() - started
         blown = []
-        if total_calls >= policy.max_tool_calls:
+        if policy.max_tool_calls > 0 and total_calls >= policy.max_tool_calls:
             blown.append(f"tool calls {total_calls}/{policy.max_tool_calls}")
-        if total_bytes >= policy.max_total_read_bytes:
+        if policy.max_total_read_bytes > 0 and \
+                total_bytes >= policy.max_total_read_bytes:
             blown.append(f"read {total_bytes / 1048576:.1f}/"
                          f"{policy.max_total_read_bytes / 1048576:.0f} MiB")
-        if elapsed > policy.wall_clock_seconds:
+        if policy.wall_clock_seconds > 0 and elapsed > policy.wall_clock_seconds:
             blown.append(f"wall clock {int(elapsed)}/"
                          f"{policy.wall_clock_seconds}s")
         if blown:
