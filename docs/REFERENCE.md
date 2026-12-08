@@ -416,6 +416,7 @@ as a starting point.
 | `--host` | Host scope (comma-separated for multi-host) |
 | `--dc` | Domain controller for domain queries |
 | `--source` | Directory transport: `auto`(=LDAP) / `ldap` / `adws` |
+| `--max-tool-calls` / `--read-budget-mb` / `--wall-clock-minutes` | global budgets across the sweep (defaults 100 / 10 MiB / 30 min); the skipped-budget line names the one that blew |
 | `--computers-filter` | domain: LDAP filter for host selection |
 | `--max-hosts` | domain: cap the number of computers swept |
 | `--read-gate` | `none` / `ai` / `size` |

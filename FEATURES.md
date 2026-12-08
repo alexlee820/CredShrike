@@ -96,7 +96,7 @@ restored findings get the 🔒 PasteGuard badge.
 | `--redact` / `--redact-pattern` | literal/regex masking before the LLM |
 | `--scan-patterns` | custom regexes for regex-sweep |
 | `--skip-exts` | extensions to skip entirely |
-| budgets | `max_tool_calls` (100), `max_total_read_bytes` (10 MiB), `wall_clock_seconds` (1800) — policy keys |
+| budgets | `--max-tool-calls` (100), `--read-budget-mb` (10), `--wall-clock-minutes` (30) — global caps across the sweep; the skip line names which one blew |
 | audit | every tool call → redacted JSONL |
 
 ## 9. Commands

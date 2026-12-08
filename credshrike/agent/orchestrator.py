@@ -1334,13 +1334,22 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
         # budget gate
         total_bytes = sum(r["bytes_read"] for r in results)
         total_calls = sum(r["tool_calls"] for r in results)
-        if total_calls >= policy.max_tool_calls or \
-                total_bytes >= policy.max_total_read_bytes or \
-                time.time() - started > policy.wall_clock_seconds:
+        elapsed = time.time() - started
+        blown = []
+        if total_calls >= policy.max_tool_calls:
+            blown.append(f"tool calls {total_calls}/{policy.max_tool_calls}")
+        if total_bytes >= policy.max_total_read_bytes:
+            blown.append(f"read {total_bytes / 1048576:.1f}/"
+                         f"{policy.max_total_read_bytes / 1048576:.0f} MiB")
+        if elapsed > policy.wall_clock_seconds:
+            blown.append(f"wall clock {int(elapsed)}/"
+                         f"{policy.wall_clock_seconds}s")
+        if blown:
             entry["status"] = "skipped-budget"
             _update_manifest_host(manifest, entry, started,
                                   total_bytes=total_bytes, total_calls=total_calls)
-            echo(f"[domain] {host}: SKIPPED — global budget exhausted")
+            echo(f"[domain] {host}: SKIPPED — global budget exhausted: "
+                 f"{'; '.join(blown)}")
             continue
         if not reachable_check(host):
             entry["status"] = "unreachable"

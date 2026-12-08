@@ -355,3 +355,22 @@ def test_cmd_agent_host_preset_runs_end_to_end(tmp_path, fake_smb, monkeypatch):
     # the host loop completed: audit log + report landed in the audit dir
     assert list(tmp_path.glob("*.jsonl")), "no audit log written"
     assert list(tmp_path.glob("*.report.html")), "no report written"
+
+
+def test_budget_gate_message_names_the_blown_budget(tmp_path, fake_smb):
+    """The skip line must say WHICH budget blew (calls/bytes/clock) — the
+    user-facing answer to 'why was my host skipped'."""
+    policy = Policy()
+    policy.analysis_mode = "batch"
+    policy.analysis_triage = False
+    policy.max_total_read_bytes = 10   # blows after the first host's dump
+    lines = []
+    result = run_domain_sweep(
+        credential=_credential(), policy=policy, audit_dir=str(tmp_path),
+        client_factory=_client_factory_for_hosts({}),
+        echo=lines.append, source_override=_computers,
+        reachable_check=lambda host: True)
+    skip_lines = [l for l in lines if "SKIPPED" in l and "budget" in l]
+    assert skip_lines
+    assert "read" in skip_lines[0] and "MiB" in skip_lines[0]   # culprit + numbers
+    assert "/" in skip_lines[0]

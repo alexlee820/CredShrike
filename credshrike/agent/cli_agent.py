@@ -558,6 +558,15 @@ def register(subparsers) -> None:
                         "review of the explicit --host(s) only; 'regex-sweep' = "
                         "regex triage then AI judgment (fast/cheap). Old names "
                         "'full-domain'/'full'/'snaffler' still work as aliases")
+    p.add_argument("--max-tool-calls", type=int, default=None,
+                   help="global budget: total tool calls across the sweep "
+                        "(default 100)")
+    p.add_argument("--read-budget-mb", type=int, default=None,
+                   help="global budget: total bytes read across the sweep, "
+                        "MiB (default 10)")
+    p.add_argument("--wall-clock-minutes", type=int, default=None,
+                   help="global budget: sweep wall clock, minutes "
+                        "(default 30) - hosts past this are skipped-budget")
     p.add_argument("--computers-filter", default="",
                    help="domain: extra LDAP filter for host selection, e.g. "
                         "'(operatingSystem=*Server*)'")
