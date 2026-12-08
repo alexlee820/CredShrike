@@ -526,6 +526,62 @@ def test_web_resume_run(client, monkeypatch, tmp_path):
     assert "ws01" not in str(factory.state["goals"])
 
 
+def test_web_resume_overdue_run_budget_default_off(client, monkeypatch, tmp_path):
+    """A web resume of a manifest whose elapsed_s already exceeds the
+    default 1800s wall clock must not skip every host: the domain/host
+    budget-off default has to apply to the resume path too. An explicit
+    wall clock from the form is still honored."""
+    import credshrike.agent.orchestrator as orch
+    import credshrike.smb_session as smb_mod
+    from test_agent import FakeSMB
+    from credshrike.config import Policy
+    from credshrike.domain.base import ComputerRecord
+    from credshrike.runstate import RunManifest, fingerprint_components
+    import credshrike.agent.session as session_mod
+
+    fake = FakeSMB()
+    monkeypatch.setattr(session_mod.AgentSession, "smb", lambda self, host: fake)
+    monkeypatch.setattr(smb_mod, "create_smb_session",
+                        lambda *a, **k: (_ for _ in ()).throw(ConnectionError("no SMB")))
+
+    run = tmp_path / "domain_20261112T101010Z"
+    run.mkdir(parents=True)
+    policy = Policy()
+    mf = RunManifest.create(str(run), hosts=["ws02.corp.local"],
+                            components=fingerprint_components("", "auto", "", None, policy),
+                            computers=[{"cn": "WS02", "dns_name": "ws02.corp.local"}])
+    # the interrupted run already burned past the default 1800s clock
+    mf.record_budget(bytes_read=4096, tool_calls=3, elapsed_s=2000)
+    mf.save()
+
+    statuses = []
+    real = orch.run_domain_sweep
+
+    def spy(**kw):
+        res = real(**kw)
+        statuses.extend(h["status"] for h in res["hosts"])
+        return res
+    monkeypatch.setattr(orch, "run_domain_sweep", spy)
+    # the manifest's computers are reused on resume; the sweep never hits AD
+    monkeypatch.setattr(orch, "_resolve_computers",
+                        lambda *a, **k: [ComputerRecord(cn="WS02", dns_name="ws02.corp.local")])
+    monkeypatch.setattr(orch, "_port_open", lambda host, port=445, timeout=3: True)
+
+    from types import SimpleNamespace as NS
+
+    class Ok:
+        def create(self, **kw):
+            return NS(stop_reason="end_turn", content=[NS(type="text", text="ok")])
+    monkeypatch.setattr(webapp, "_client_factory", lambda: NS(messages=Ok()))
+
+    # empty budget fields → budgets OFF → the overdue manifest is still swept
+    run_id = client.post("/api/runs", json=_params(
+        preset="full-domain", goal="", resume_dir=str(run))).get_json()["id"]
+    s = _wait_status(client, run_id, {"done", "error"}, timeout=20)
+    assert s["status"] == "done", s.get("error")
+    assert statuses and "skipped-budget" not in statuses, statuses
+
+
 def test_ui_script_parses(tmp_path):
     """The inline <script> must PARSE — one unterminated regex literal
     (heredoc-mangled escape) once killed every button on the page with

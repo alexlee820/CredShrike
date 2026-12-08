@@ -156,6 +156,21 @@ def _execute_run(state: RunState) -> None:
             from .socks_proxy import apply_socks_proxy
             apply_socks_proxy(policy.socks_proxy)
 
+        # default preset: bare runs (no preset AND no goal) → domain sweep;
+        # normalize old spellings (full/full-domain/snaffler) to canonical.
+        # Resolved BEFORE the resume branch: a resumed run carries the same
+        # preset, and the budget defaults must apply to it too.
+        from .agent.cli_agent import (DOMAIN_PRESET, HOST_PRESET,
+                                      normalize_preset)
+        effective_preset = normalize_preset(
+            params.get("preset") or ("" if params.get("goal") else DOMAIN_PRESET))
+
+        # deterministic sweeps (domain/host): budget caps default OFF — the
+        # read scope was the operator's choice, not the model's. Must run
+        # before the resume branch: a resumed manifest already carries its
+        # elapsed_s, so a default 1800s clock would skip every host at once.
+        _apply_sweep_budget_defaults(policy, effective_preset, params)
+
         # resume an interrupted sweep: run params come from the manifest,
         # credentials from this form; fingerprint mismatches surface as
         # state.error via the except below
@@ -180,25 +195,6 @@ def _execute_run(state: RunState) -> None:
             state.audit_path = summary["run_dir"]
             state.status = "done"
             return
-
-        # default preset: bare runs (no preset AND no goal) → domain sweep;
-        # normalize old spellings (full/full-domain/snaffler) to canonical
-        from .agent.cli_agent import (DOMAIN_PRESET, HOST_PRESET,
-                                      normalize_preset)
-        effective_preset = normalize_preset(
-            params.get("preset") or ("" if params.get("goal") else DOMAIN_PRESET))
-
-        # deterministic sweeps (domain/host): budget caps default OFF —
-        # the read scope was the operator's choice, not the model's.
-        # Keys match the limits&budgets form fields (max_total_read_bytes /
-        # wall_clock_seconds in policy units) so an explicit value WINS.
-        if effective_preset in ("domain", "host"):
-            if not params.get("max_tool_calls"):
-                policy.max_tool_calls = 0
-            if not params.get("max_total_read_bytes"):
-                policy.max_total_read_bytes = 0
-            if not params.get("wall_clock_seconds"):
-                policy.wall_clock_seconds = 0
 
         # 'host' preset with specific host(s) → orchestrator scoped to those hosts
         # (gets parallel dump + config banner, same as the domain sweep)
@@ -357,6 +353,23 @@ def _auth_from_params(params: dict) -> dict:
             "aes_key": params.get("aes_key", ""),
             "ticket": params.get("ticket", ""),
             "kdc": params.get("kdc", "")}
+
+
+def _apply_sweep_budget_defaults(policy: Policy, preset: str, params: dict) -> None:
+    """Deterministic sweeps (domain/host): budget caps default OFF (0 =
+    unlimited) — the read scope was the operator's choice, not the model's.
+    Mirrors cli_agent._apply_sweep_budget_defaults. Keys match the
+    limits&budgets form fields (max_total_read_bytes / wall_clock_seconds in
+    policy units, already applied by _apply_policy_overrides) so an explicit
+    value WINS; agent-driven presets keep the policy defaults."""
+    if preset not in ("domain", "host"):
+        return
+    if not params.get("max_tool_calls"):
+        policy.max_tool_calls = 0
+    if not params.get("max_total_read_bytes"):
+        policy.max_total_read_bytes = 0
+    if not params.get("wall_clock_seconds"):
+        policy.wall_clock_seconds = 0
 
 
 def _apply_policy_overrides(policy: Policy, params: dict) -> None:

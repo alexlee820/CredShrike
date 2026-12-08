@@ -55,9 +55,11 @@ class Budget:
     def why(self) -> Optional[str]:
         if self.max_tool_calls > 0 and self.tool_calls >= self.max_tool_calls:
             return f"tool-call budget exhausted ({self.max_tool_calls} calls)"
-        if self.max_total_read_bytes > 0 and                 self.bytes_read >= self.max_total_read_bytes:
+        if self.max_total_read_bytes > 0 and \
+                self.bytes_read >= self.max_total_read_bytes:
             return f"byte budget exhausted ({self.max_total_read_bytes} bytes read)"
-        if (time.monotonic() - self.started) > self.wall_clock_seconds:
+        if self.wall_clock_seconds > 0 and \
+                (time.monotonic() - self.started) > self.wall_clock_seconds:
             return f"time budget exhausted ({self.wall_clock_seconds}s)"
         return None
 
