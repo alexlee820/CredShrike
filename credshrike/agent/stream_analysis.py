@@ -436,9 +436,10 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
                     text = _extract_office_text(data, ext)
                     if text:
                         content = text
-                with budget_lock:
-                    session.budget.bytes_read += len(data)
-                ledger.bytes_read += len(data)
+                if not read.get("cache_hit"):   # local-db bytes are free
+                    with budget_lock:
+                        session.budget.bytes_read += len(data)
+                    ledger.bytes_read += len(data)
                 masked = content
                 if masker is not None:
                     masked, _hits = masker.mask_text(content)

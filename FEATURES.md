@@ -86,7 +86,7 @@ restored findings get the 🔒 PasteGuard badge.
 |---|---|
 | `--resume <run_dir>` / `--resume latest` | continue an interrupted domain sweep: done hosts skipped, done shares reused, stream-mode file verdicts carried over (no LLM replay), budget restored; fingerprint mismatch refuses and names the changed keys |
 | `credshrike runs list` | every run with progress + resumable flag + the copy-paste resume command |
-| `--no-cache` / `--refresh` / `--cache-ttl-hours` / `--no-content-cache` | the shared `runs/.cache/inventory.db`: computers/shares/listings/reads survive runs (size+mtime freshness); re-sweeps only fetch what changed. Git-ignored |
+| `--no-cache` / `--refresh` / `--cache-ttl-hours` / `--no-content-cache` | the shared `runs/.cache/inventory.db`: computers/shares/listings/reads survive runs (size+mtime freshness); re-sweeps only fetch what changed — **cached reads are exempt from the read budget**. Git-ignored |
 
 ## 8. Safety rails
 

@@ -390,28 +390,34 @@ def _dump_single_share(session, host: str, share_name: str,
             data = _b64.b64decode(read.get("content_b64", ""))
             echo(f"  ✓ [T{short_thread}] {path} ({len(data)}B)")
 
+            entry = None
             if ext in _OFFICE_EXTRACTABLE and data:
                 text = _extract_office_text(data, ext)
                 if text:
                     echo(f"  ✓ [T{short_thread}] extracted {len(text)} chars from {path}")
-                return path, {"content": text if text else f"(empty {ext})",
-                             "size": file_info["size"],
-                             "head_truncated": len(data) >= per_file}
-            return path, {"content": data.decode("utf-8", errors="replace"),
+                entry = {"content": text if text else f"(empty {ext})",
                          "size": file_info["size"],
                          "head_truncated": len(data) >= per_file}
+            else:
+                entry = {"content": data.decode("utf-8", errors="replace"),
+                         "size": file_info["size"],
+                         "head_truncated": len(data) >= per_file}
+            # cache-hit bytes never left the machine — budget stays intact
+            return path, entry, len(data) if read.get("cache_hit") else 0
         except Exception as exc:  # noqa: BLE001
             echo(f"  ! [T{short_thread}] {path} FAILED — {str(exc)[:60]}")
             return path, None
         finally:
             smb_pool.put(reader)   # return the connection
 
+    cached_bytes = 0
     with ThreadPoolExecutor(max_workers=read_threads) as pool:
         # each file is submitted exactly once → no duplicates possible
         # ThreadPoolExecutor's internal queue guarantees all tasks complete
         futures = {pool.submit(_read_one, f): f["path"] for f in file_list}
         for future in as_completed(futures):
-            path, result = future.result()
+            path, result, hit_bytes = future.result()
+            cached_bytes += hit_bytes
             if result is not None:
                 results[path] = result
                 total_bytes += len(result["content"].encode("utf-8", errors="replace"))
@@ -422,7 +428,7 @@ def _dump_single_share(session, host: str, share_name: str,
     echo(f"  ⋮ pool closed. {n_threads} thread(s) read "
          f"{len(results)}/{len(file_list)} files, {total_bytes // 1024}K, {errors} error(s)")
 
-    session.budget.bytes_read += total_bytes
+    session.budget.bytes_read += total_bytes - cached_bytes
 
     # Phase 3: build file entries (in original walk order, not completion
     # order). Rendering/splitting across context windows is the CALLER's job.

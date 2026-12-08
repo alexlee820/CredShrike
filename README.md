@@ -322,7 +322,7 @@ lab. Two mechanisms fix that:
 computer lists, share lists, directory walks and file reads are cached
 across runs, keyed for freshness (size + mtime where the listing provides
 it, TTL otherwise). A re-sweep of the same lab only fetches what changed.
-Permission/ACL probes are never cached. `--no-cache` disables,
+Permission/ACL probes are never cached. Cache hits are exempt from the global read budget — they served local-db bytes, so a resume or re-sweep never re-pays for content it already collected. `--no-cache` disables,
 `--refresh` wipes, `--no-content-cache` keeps metadata but not file bytes,
 `--cache-ttl-hours` tunes the window (default 24).
 

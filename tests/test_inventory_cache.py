@@ -294,3 +294,20 @@ def test_cache_db_lives_under_dot_cache_dir(tmp_path):
         assert (tmp_path / "runs" / ".cache" / "inventory.db").exists()
     finally:
         c.close()
+
+
+def test_cache_hits_are_marked_for_budget_exemption(cache, patched, counter):
+    """The read budget is a cap on bytes pulled from the TARGET network —
+    a cache hit serves local-db bytes, so the result carries cache_hit and
+    consumers (stream/batch) skip the budget add."""
+    s = _session(cache)
+    s.read_file("IT", "creds.txt", 0, 100)          # miss → populate
+    hit = s.read_file("IT", "creds.txt", 0, 50)     # hit → marked
+    miss = patched and None
+    assert hit.get("cache_hit") is True
+    # and a fresh fetch (put path) carries no marker
+    with cache._lock:
+        cache._db.execute("DELETE FROM file_reads")
+        cache._db.commit()
+    again = s.read_file("IT", "creds.txt", 0, 50)
+    assert not again.get("cache_hit")

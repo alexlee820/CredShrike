@@ -384,3 +384,25 @@ def test_focus_injected_into_stream_batch_prompts(session):
     assert "OPERATOR FOCUS" in state["seen"]
     assert "flag anything HR related" in state["seen"]
     assert result["stats"]["files_dumped"] == 3   # focus changes nothing else
+
+
+def test_cache_hit_reads_do_not_consume_budget(session):
+    """Stream analysis: bytes served from the inventory cache are exempt
+    from the global read budget (they never touched the target)."""
+    client, _state = _fake_client({"creds.txt": "", "notes.txt": "",
+                                   "more.txt": ""})
+
+    class CacheHitFake(_FakeSMB):
+        def read_file(self, share, path, offset=0, max_bytes=65536):
+            out = super().read_file(share, path, offset, max_bytes)
+            out["cache_hit"] = True
+            return out
+
+    session.smb = lambda host: CacheHitFake(
+        {"creds.txt": "", "notes.txt": "", "more.txt": ""})
+    before = session.budget.bytes_read
+    analyze_share_streaming(
+        credential=session.credential, policy=session.policy,
+        audit=session.audit, session=session, host="fs01", share_name="IT",
+        client_factory=lambda: client, echo=lambda l: None)
+    assert session.budget.bytes_read == before   # all reads were cache hits

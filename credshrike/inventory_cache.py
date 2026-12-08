@@ -333,7 +333,11 @@ class InventoryCache:
             return {"share": share, "path": path, "offset": offset,
                     "size": len(slice_b),
                     "truncated": len(slice_b) == max_bytes,
-                    "content_b64": base64.b64encode(slice_b).decode("ascii")}
+                    "content_b64": base64.b64encode(slice_b).decode("ascii"),
+                    # cache_hit marker: consumers exempt these bytes from
+                    # the read budget — they came from the local db, not
+                    # the target network
+                    "cache_hit": True}
         return None
 
     def put_read(self, host: str, share: str, path: str, result: dict) -> None:
