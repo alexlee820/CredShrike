@@ -2,405 +2,1797 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>CredShrike agent console</title>
-  <link rel="icon" type="image/png" href="/logo.png"/>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CredShrike · Agent Console</title>
+<link rel="icon" type="image/png" href="/logo.png"/>
 <style>
-  :root { --bg:#101418; --panel:#171d24; --line:#26303a; --fg:#cdd6e0; --dim:#7d8a99;
-          --acc:#4da3ff; --ok:#43d17c; --warn:#ffb84d; --err:#ff6b6b; --hit:#ffd166; }
-  * { box-sizing:border-box; }
-  body { margin:0; font:14px/1.5 "Segoe UI",system-ui,sans-serif; background:var(--bg); color:var(--fg); }
-  header { display:flex; align-items:center; justify-content:space-between;
-    padding:10px 24px; border-bottom:1px solid var(--line); }
-  header .tag { color:var(--dim); font-size:12px; width:240px; }
-  header .tag.right { text-align:right; }
-  header h1 { font-size:16px; margin:0; letter-spacing:.5px; text-align:center; flex:1; }
+  :root {
+    --bg-canvas: #070c13;
+    --bg-surface: #0e1622;
+    --bg-surface-2: #121c2b;
+    --bg-elevated: #172336;
+    --bg-input: #0a1019;
+    --bg-terminal: #05090f;
+    --border: #1e2e42;
+    --border-subtle: #162233;
+    --border-hover: #2d4460;
+    --fg: #e2ebf5;
+    --fg-muted: #8b9db3;
+    --fg-dim: #5d7087;
+    --accent: #22d3ee;
+    --accent-2: #38bdf8;
+    --accent-soft: rgba(34, 211, 238, 0.12);
+    --accent-glow: rgba(34, 211, 238, 0.25);
+    --ok: #34d399;
+    --ok-soft: rgba(52, 211, 153, 0.14);
+    --warn: #fbbf24;
+    --warn-soft: rgba(251, 191, 36, 0.14);
+    --err: #f87171;
+    --err-soft: rgba(248, 113, 113, 0.14);
+    --purple: #a78bfa;
+    --radius-sm: 6px;
+    --radius: 10px;
+    --radius-lg: 14px;
+    --mono: "Cascadia Code", "Fira Code", Consolas, ui-monospace, monospace;
+    --sans: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  }
 
-  main { display:grid; grid-template-columns:1fr 1fr; gap:16px;
-    max-width:1400px; margin:16px auto; padding:0 20px; align-items:stretch; }
-  .panel { background:var(--panel); border:1px solid var(--line); border-radius:10px;
-    padding:16px; display:flex; flex-direction:column; }
-  .panel h2 { font-size:13px; margin:0 0 12px; color:var(--acc);
-    text-transform:uppercase; letter-spacing:1px; text-align:center; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    font: 14px/1.5 var(--sans);
+    color: var(--fg);
+    background-color: var(--bg-canvas);
+    background-image:
+      radial-gradient(ellipse 80% 45% at 50% -12%, rgba(34, 211, 238, 0.11), transparent 65%),
+      radial-gradient(ellipse 40% 35% at 90% 10%, rgba(56, 189, 248, 0.06), transparent 60%);
+    background-attachment: fixed;
+    display: flex;
+    flex-direction: column;
+    min-height: 100vh;
+  }
 
-  /* symmetric two-column form grid */
-  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:6px 12px; }
-  .field { display:flex; flex-direction:column; min-width:0; }
-  .field.full { grid-column:1 / -1; }
-  label { font-size:12px; color:var(--dim); margin:0 0 3px; }
-  input, select, textarea { width:100%; background:#0d1117; color:var(--fg);
-    border:1px solid var(--line); border-radius:6px; padding:7px 9px; font:inherit; }
-  input:focus, select:focus, textarea:focus { outline:1px solid var(--acc); }
-  textarea { resize:vertical; }
-  #goal { min-height:64px; } #followup { min-height:44px; } #redactPatterns { min-height:48px; }
+  .hidden { display: none !important; }
+  .mono { font-family: var(--mono); }
 
-  hr { border:0; border-top:1px solid var(--line); margin:12px 0; }
-  summary { color:var(--dim); font-size:12px; cursor:pointer; text-align:center; }
+  /* ==================== Top App Bar ==================== */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+    align-items: center;
+    gap: 16px;
+    padding: 10px 24px;
+    background: rgba(8, 13, 20, 0.86);
+    backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    min-width: 0;
+  }
+  .brand-logo {
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    border: 1px solid rgba(34, 211, 238, 0.45);
+    box-shadow: 0 0 14px rgba(34, 211, 238, 0.22);
+    object-fit: cover;
+    flex-shrink: 0;
+  }
+  .brand-text { display: flex; flex-direction: column; line-height: 1.15; }
+  .brand-title {
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: 0.3px;
+    color: #f4f9ff;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .trust-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.7px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    color: var(--ok);
+    background: var(--ok-soft);
+    border: 1px solid rgba(52, 211, 153, 0.28);
+  }
+  .brand-sub { font-size: 11px; color: var(--fg-dim); margin-top: 2px; }
 
-  button { background:var(--acc); border:0; color:#08121d; font-weight:600;
-    border-radius:6px; padding:9px 14px; cursor:pointer; margin-top:12px; width:100%; }
-  button.secondary { background:#22303d; color:var(--fg); }
-  button:hover { filter:brightness(1.1); }
-  .htmllink { display:block; text-align:center; margin-top:8px; color:var(--acc);
-    font-size:13px; text-decoration:none; padding:8px; border:1px dashed var(--line);
-    border-radius:6px; }
-  .btnrow { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
-  .btnrow button { margin-top:12px; }
-  .hint { font-size:11px; color:var(--dim); margin-top:8px; text-align:center; }
+  /* Primary View Switcher */
+  .nav-tabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px;
+    border-radius: 10px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+  }
+  .nav-tab {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    background: transparent;
+    border: 0;
+    color: var(--fg-muted);
+    font: 600 13px/1 var(--sans);
+    padding: 8px 15px;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+    width: auto;
+    margin: 0;
+  }
+  .nav-tab:hover { color: var(--fg); background: rgba(255, 255, 255, 0.04); }
+  .nav-tab.active {
+    color: #06131c;
+    background: linear-gradient(135deg, var(--accent), var(--accent-2));
+    box-shadow: 0 2px 10px rgba(34, 211, 238, 0.28);
+  }
+  .nav-count {
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    color: inherit;
+  }
+  .nav-tab.active .nav-count { background: rgba(6, 19, 28, 0.18); }
+  .pulse-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 8px var(--accent);
+    animation: pulse 1.5s infinite;
+  }
+  .nav-tab.active .pulse-dot { background: #06131c; box-shadow: none; }
+  @keyframes pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.4; transform: scale(0.8); }
+  }
 
-  /* right panel: symmetric blocks */
-  #empty { color:var(--dim); text-align:center; margin:auto 0; padding:60px 0; }
-  .kv { display:flex; gap:16px; flex-wrap:wrap; justify-content:center;
-    font-size:12px; color:var(--dim); margin:2px 0 6px; }
-  .kv b { color:var(--fg); font-weight:600; }
-  .bar { height:6px; background:#0d1117; border-radius:4px; overflow:hidden; margin:0 0 10px; }
-  .bar > i { display:block; height:100%; background:var(--acc); width:0;
-    transition:width .4s; }
+  .topbar-right {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 10px;
+    min-width: 0;
+  }
+  #runBadgeWrap { display: inline-flex; align-items: center; gap: 8px; }
+  .starttime { font-size: 11px; color: var(--fg-dim); font-family: var(--mono); }
 
-  #live { background:#0b0f13; border:1px solid var(--line); border-radius:8px;
-    padding:10px 12px; height:300px; overflow-y:auto;
-    font:12px/1.5 Consolas,monospace; white-space:pre-wrap; }
-  #live .hit { color:var(--hit); }
-  #live .err { color:var(--err); }
-  #live .call { color:var(--acc); }
-  #live .walk { color:var(--dim); }
-  #live .transport { color:#43d17c; font-weight:600; }
-  #live .parallel { color:#b68cff; font-weight:600; }
-  #live .waiting { color:#ffb84d; }
-  #live .thread-read { color:#4da3ff; font-size:11px; }
-  #live .thread-done { color:#43d17c; font-size:11px; }
-  #live .thread-err { color:#ff6b6b; font-size:11px; }
-  #live div time { color:#4a5568; font-size:10px; margin-right:6px; }
+  /* ==================== Status & Transport Badges ==================== */
+  .status {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.6px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+  .status.starting, .status.running {
+    background: var(--accent-soft);
+    color: var(--accent);
+    border: 1px solid rgba(34, 211, 238, 0.35);
+  }
+  .status.done, .status.complete {
+    background: var(--ok-soft);
+    color: var(--ok);
+    border: 1px solid rgba(52, 211, 153, 0.32);
+  }
+  .status.error {
+    background: var(--err-soft);
+    color: var(--err);
+    border: 1px solid rgba(248, 113, 113, 0.35);
+  }
+  .status.stopped, .status.resumable {
+    background: var(--warn-soft);
+    color: var(--warn);
+    border: 1px solid rgba(251, 191, 36, 0.35);
+  }
 
-  .bottom { display:grid; grid-template-columns:2fr 1fr; gap:12px; margin-top:12px;
-    flex:1; min-height:0; }
-  .cell { display:flex; flex-direction:column; min-height:0; }
-  .cell label { margin-bottom:4px; }
-  #report, #flagged { background:#0b0f13; border:1px solid var(--line); border-radius:8px;
-    padding:10px 12px; overflow-y:auto; white-space:pre-wrap;
-    font:12px/1.5 Consolas,monospace; flex:1; }
-  #report { max-height:360px; }
-  #flagged { color:var(--warn); font-size:11px; }
+  .transport-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.5px;
+    font-family: var(--mono);
+  }
+  .transport-badge.adws { background: rgba(52, 211, 153, 0.14); color: var(--ok); border: 1px solid rgba(52, 211, 153, 0.32); }
+  .transport-badge.ldap { background: rgba(56, 189, 248, 0.14); color: var(--accent-2); border: 1px solid rgba(56, 189, 248, 0.32); }
+  .transport-badge.auto { background: rgba(251, 191, 36, 0.14); color: var(--warn); border: 1px solid rgba(251, 191, 36, 0.32); }
 
-  .status { font-size:12px; padding:2px 10px; border-radius:10px; white-space:nowrap; }
-  .status.running { background:#20344a; color:var(--acc); }
-  .starttime { font-size:11px; color:var(--dim); margin-left:10px; }
-  .transport-badge { display:inline-block; padding:2px 10px; border-radius:10px;
-    font-size:12px; font-weight:700; margin-left:8px; letter-spacing:.5px; }
-  .transport-badge.adws { background:#1a3a2a; color:#43d17c; border:1px solid #2d5a40; }
-  .transport-badge.ldap { background:#1a2a4a; color:#4da3ff; border:1px solid #2d4a6a; }
-  .transport-badge.auto { background:#3a3520; color:#ffb84d; border:1px solid #5a5030; }
-  .status.done { background:#16351f; color:var(--ok); }
-  .status.error { background:#3d1c1c; color:var(--err); }
-  .status.stopped { background:#3a2f16; color:var(--warn); }
-  .hidden { display:none !important; }
-  /* overflow guards: grid items default to min-width:auto — one long log
-     line would blow the whole layout to 30000px+ */
-  .panel, #live, #report, #flagged, .kv, .bar, .bottom .cell { min-width:0; }
-  #live div { white-space:pre-wrap; overflow-wrap:anywhere; word-break:break-word; }
-  .logtab { background:#0d1117; color:var(--dim); border:1px solid var(--line);
-            border-radius:6px; padding:2px 10px; font-size:12px; cursor:pointer;
-            margin-right:6px; }
-  .logtab.active { color:var(--fg); border-color:var(--acc); }
-  .chip { display:inline-block; border:1px solid var(--line); border-radius:9px;
-          font-size:11px; padding:1px 8px; margin-left:4px; cursor:pointer;
-          color:var(--dim); }
-  .chip.on { color:#8fd6a8; border-color:#2f6b4a; }
-  #report, #flagged { overflow-wrap:anywhere; word-break:break-word; }
+  /* ==================== Workspace Container ==================== */
+  main {
+    flex: 1;
+    width: 100%;
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 20px 24px 96px;
+  }
+  .view { display: flex; flex-direction: column; gap: 16px; }
+
+  /* ==================== Cards ==================== */
+  .card {
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 18px 20px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
+    min-width: 0;
+  }
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 14px;
+    flex-wrap: wrap;
+  }
+  .card-title {
+    margin: 0;
+    font-size: 12px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 1px;
+    color: var(--accent);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .card-sub { font-size: 12px; color: var(--fg-dim); }
+  .summary-pills { display: flex; gap: 6px; flex-wrap: wrap; }
+  .pill {
+    font-size: 11px;
+    font-family: var(--mono);
+    padding: 2px 9px;
+    border-radius: 999px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    color: var(--fg-muted);
+    white-space: nowrap;
+  }
+  .pill.on { color: var(--accent); border-color: rgba(34, 211, 238, 0.35); background: var(--accent-soft); }
+  .pill.ok { color: var(--ok); border-color: rgba(52, 211, 153, 0.35); background: var(--ok-soft); }
+  .pill.warn { color: var(--warn); border-color: rgba(251, 191, 36, 0.35); background: var(--warn-soft); }
+
+  /* ==================== Grid Helpers ==================== */
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; align-items: stretch; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 14px; }
+  .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px 14px; }
+  .grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  .field { display: flex; flex-direction: column; min-width: 0; }
+  .field.full { grid-column: 1 / -1; }
+  .field.span2 { grid-column: span 2; }
+
+  label {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--fg-muted);
+    margin: 0 0 5px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .label-hint { font-size: 11px; color: var(--fg-dim); font-weight: 400; }
+
+  input, select, textarea {
+    width: 100%;
+    background: var(--bg-input);
+    color: var(--fg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 8px 11px;
+    font: 13px/1.4 var(--sans);
+    transition: border-color 0.15s, box-shadow 0.15s, background 0.15s;
+  }
+  input[type="password"], input.mono-input, textarea.mono-input { font-family: var(--mono); font-size: 12.5px; }
+  input:hover, select:hover, textarea:hover { border-color: var(--border-hover); }
+  input:focus, select:focus, textarea:focus {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.14);
+  }
+  input::placeholder, textarea::placeholder { color: #475a70; }
+  textarea { resize: vertical; }
+  #goal { min-height: 62px; }
+  #followup { min-height: 54px; }
+  #redactPatterns { min-height: 58px; font-family: var(--mono); font-size: 12px; }
+
+  .input-wrap { position: relative; display: flex; align-items: center; }
+  .input-wrap input { padding-right: 36px; }
+  .eye-btn {
+    position: absolute;
+    right: 6px;
+    background: transparent;
+    border: 0;
+    color: var(--fg-dim);
+    cursor: pointer;
+    padding: 4px 6px;
+    border-radius: 4px;
+    font-size: 12px;
+    width: auto;
+    margin: 0;
+  }
+  .eye-btn:hover { color: var(--fg); background: rgba(255, 255, 255, 0.06); }
+
+  .field-highlight input, .field-highlight select {
+    border-color: rgba(34, 211, 238, 0.45);
+    background: rgba(34, 211, 238, 0.04);
+  }
+  .sub-divider {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 14px 0 10px;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.7px;
+    color: var(--fg-dim);
+  }
+  .sub-divider::after {
+    content: "";
+    flex: 1;
+    height: 1px;
+    background: var(--border-subtle);
+  }
+
+  /* ==================== Preset Cards ==================== */
+  .preset-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .preset-card {
+    display: flex !important;
+    flex-direction: column;
+    align-items: stretch;
+    justify-content: flex-start;
+    text-align: left;
+    white-space: normal !important;
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 12px 13px;
+    cursor: pointer;
+    color: var(--fg);
+    transition: border-color 0.15s, background 0.15s, transform 0.12s;
+    gap: 5px;
+    margin: 0;
+    width: 100%;
+    min-width: 0;
+  }
+  .preset-card:hover { border-color: var(--border-hover); background: var(--bg-surface-2); }
+  .preset-card.active {
+    border-color: var(--accent);
+    background: linear-gradient(180deg, rgba(34, 211, 238, 0.12), rgba(34, 211, 238, 0.03));
+    box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.25), 0 4px 16px rgba(34, 211, 238, 0.08);
+  }
+  .preset-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; }
+  .preset-name { font-size: 13px; font-weight: 700; color: #f2f7fd; }
+  .preset-tag {
+    font-size: 10px;
+    font-family: var(--mono);
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--fg-muted);
+    flex-shrink: 0;
+  }
+  .preset-card.active .preset-tag { background: rgba(34, 211, 238, 0.22); color: var(--accent); }
+  .preset-desc { font-size: 11.5px; color: var(--fg-muted); line-height: 1.4; white-space: normal; }
+
+  /* ==================== Segmented Controls ==================== */
+  .seg {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
+    gap: 4px;
+    padding: 3px;
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    margin-bottom: 12px;
+  }
+  .seg-btn {
+    background: transparent;
+    border: 0;
+    color: var(--fg-muted);
+    font: 600 12px/1 var(--sans);
+    padding: 8px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+    margin: 0;
+    width: 100%;
+    text-align: center;
+  }
+  .seg-btn:hover { color: var(--fg); background: rgba(255, 255, 255, 0.04); }
+  .seg-btn.active {
+    background: var(--bg-elevated);
+    color: var(--accent);
+    box-shadow: inset 0 0 0 1px rgba(34, 211, 238, 0.35);
+  }
+
+  /* ==================== Toggle Switches ==================== */
+  .toggle-list {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 10px;
+  }
+  .toggle-row {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 12px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    cursor: pointer;
+    transition: border-color 0.15s;
+    margin: 0;
+  }
+  .toggle-row:hover { border-color: var(--border-hover); }
+  .toggle-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .toggle-title { font-size: 12.5px; font-weight: 600; color: var(--fg); }
+  .toggle-desc { font-size: 11px; color: var(--fg-dim); line-height: 1.35; }
+  .toggle-desc code {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--fg-muted);
+    background: rgba(255, 255, 255, 0.05);
+    padding: 0 4px;
+    border-radius: 3px;
+  }
+  .switch {
+    position: relative;
+    width: 36px;
+    height: 20px;
+    flex-shrink: 0;
+    margin-top: 2px;
+  }
+  .switch input {
+    opacity: 0;
+    width: 100%;
+    height: 100%;
+    position: absolute;
+    inset: 0;
+    margin: 0;
+    cursor: pointer;
+    z-index: 2;
+  }
+  .switch-track {
+    position: absolute;
+    inset: 0;
+    border-radius: 999px;
+    background: #1d2b3e;
+    border: 1px solid var(--border-hover);
+    transition: background 0.18s, border-color 0.18s;
+  }
+  .switch-track::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: #8da2ba;
+    transition: transform 0.18s, background 0.18s;
+  }
+  .switch input:checked + .switch-track {
+    background: rgba(34, 211, 238, 0.26);
+    border-color: var(--accent);
+  }
+  .switch input:checked + .switch-track::after {
+    transform: translateX(16px);
+    background: var(--accent);
+    box-shadow: 0 0 8px rgba(34, 211, 238, 0.6);
+  }
+
+  /* ==================== Settings Inner Tabs ==================== */
+  .subtabs {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 10px;
+    margin-bottom: 14px;
+  }
+  .subtab {
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--fg-muted);
+    font: 600 12.5px/1 var(--sans);
+    padding: 7px 12px;
+    border-radius: 7px;
+    cursor: pointer;
+    margin: 0;
+    width: auto;
+    transition: all 0.15s;
+  }
+  .subtab:hover { color: var(--fg); background: rgba(255, 255, 255, 0.04); }
+  .subtab.active {
+    color: var(--accent);
+    background: var(--accent-soft);
+    border-color: rgba(34, 211, 238, 0.35);
+  }
+  .subpane { display: flex; flex-direction: column; gap: 14px; }
+  .limits-group-title {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.7px;
+    color: var(--fg-dim);
+    margin: 4px 0 -4px;
+  }
+
+  /* ==================== Sticky Launch Footer ==================== */
+  .launch-bar {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 35;
+    background: rgba(9, 15, 23, 0.92);
+    backdrop-filter: blur(12px);
+    border-top: 1px solid var(--border);
+    padding: 12px 24px;
+  }
+  .launch-inner {
+    max-width: 1272px;
+    margin: 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .resume-box {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: 1;
+    min-width: 260px;
+    max-width: 560px;
+  }
+  .resume-box label { margin: 0; white-space: nowrap; font-size: 12px; color: var(--fg-muted); }
+  .resume-box select { flex: 1; min-width: 180px; }
+  .launch-actions { display: flex; align-items: center; gap: 12px; }
+  .launch-note { font-size: 11px; color: var(--fg-dim); }
+  .resume-banner {
+    margin-top: 8px;
+    padding: 8px 12px;
+    border-radius: 8px;
+    background: var(--warn-soft);
+    border: 1px solid rgba(251, 191, 36, 0.3);
+    color: var(--warn);
+    font-size: 12px;
+  }
+
+  /* ==================== Buttons ==================== */
+  button, .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    font: 600 13px/1 var(--sans);
+    padding: 10px 18px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    cursor: pointer;
+    text-decoration: none;
+    transition: filter 0.15s, background 0.15s, border-color 0.15s, transform 0.08s;
+    white-space: nowrap;
+  }
+  button:active, .btn:active { transform: translateY(1px); }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-primary {
+    background: linear-gradient(135deg, var(--accent), var(--accent-2));
+    color: #05131d;
+    font-weight: 700;
+    box-shadow: 0 4px 16px rgba(34, 211, 238, 0.25);
+  }
+  .btn-primary:hover { filter: brightness(1.08); }
+  .btn-secondary {
+    background: var(--bg-elevated);
+    color: var(--fg);
+    border-color: var(--border-hover);
+  }
+  .btn-secondary:hover { background: #1d2d44; border-color: #3a577a; }
+  .btn-danger {
+    background: var(--err-soft);
+    color: var(--err);
+    border-color: rgba(248, 113, 113, 0.35);
+  }
+  .btn-danger:hover { background: rgba(248, 113, 113, 0.22); }
+  .btn-ok {
+    background: var(--ok-soft);
+    color: var(--ok);
+    border-color: rgba(52, 211, 153, 0.38);
+  }
+  .btn-ok:hover { background: rgba(52, 211, 153, 0.22); }
+  .btn-sm { padding: 7px 12px; font-size: 12px; border-radius: 6px; }
+  .btn-icon { padding: 8px 10px; font-size: 13px; }
+
+  /* ==================== Live Monitor View ==================== */
+  .empty-state {
+    text-align: center;
+    padding: 64px 24px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+    color: var(--fg-muted);
+  }
+  .empty-state img {
+    width: 64px;
+    height: 64px;
+    border-radius: 50%;
+    opacity: 0.85;
+    border: 1px solid var(--border-hover);
+  }
+  .empty-state h3 { margin: 4px 0 0; font-size: 17px; color: var(--fg); }
+  .empty-state p { margin: 0; max-width: 440px; font-size: 13px; color: var(--fg-dim); }
+  .empty-actions { display: flex; gap: 10px; margin-top: 8px; }
+
+  .monitor-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  .monitor-title-wrap { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
+  .monitor-run-title { font-size: 16px; font-weight: 700; color: #f4f9ff; }
+  .monitor-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  .ctx-strip {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 12px;
+    color: var(--fg-muted);
+    padding: 10px 12px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    margin-bottom: 10px;
+  }
+  .ctx-strip b { color: var(--fg); }
+
+  .kv {
+    display: flex;
+    gap: 14px;
+    flex-wrap: wrap;
+    align-items: center;
+    font-size: 12px;
+    color: var(--fg-muted);
+    margin: 0 0 8px;
+  }
+  .kv b { color: var(--fg); font-family: var(--mono); font-weight: 600; }
+  .bar {
+    height: 6px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    border-radius: 999px;
+    overflow: hidden;
+    margin: 0 0 12px;
+  }
+  .bar > i {
+    display: block;
+    height: 100%;
+    background: linear-gradient(90deg, var(--accent), var(--accent-2));
+    width: 0;
+    transition: width 0.4s ease;
+  }
+
+  /* Log Console */
+  .console-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+  .console-filters { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .logtab {
+    background: var(--bg-input);
+    color: var(--fg-muted);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 5px 11px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    margin: 0;
+    width: auto;
+  }
+  .logtab:hover { color: var(--fg); border-color: var(--border-hover); }
+  .logtab.active {
+    color: var(--accent);
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    border: 1px solid var(--border);
+    background: var(--bg-input);
+    border-radius: 999px;
+    font-size: 11px;
+    font-family: var(--mono);
+    padding: 3px 9px;
+    cursor: pointer;
+    color: var(--fg-muted);
+    transition: all 0.15s;
+  }
+  .chip:hover { border-color: var(--border-hover); color: var(--fg); }
+  .chip.on { color: var(--ok); border-color: rgba(52, 211, 153, 0.48); background: var(--ok-soft); }
+
+  .console-tools { display: flex; align-items: center; gap: 8px; }
+  .log-search {
+    width: 210px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-family: var(--mono);
+  }
+  .line-count { font-size: 11px; font-family: var(--mono); color: var(--fg-dim); }
+
+  #live {
+    background: var(--bg-terminal);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+    height: clamp(320px, 50vh, 580px);
+    overflow-y: auto;
+    font: 12px/1.55 var(--mono);
+    white-space: pre-wrap;
+    min-width: 0;
+  }
+  #live div { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; padding: 1px 0; }
+  #live div time { color: #43566e; font-size: 11px; margin-right: 8px; user-select: none; }
+  #live .hit { color: var(--warn); font-weight: 600; }
+  #live .err { color: var(--err); }
+  #live .call { color: var(--accent-2); }
+  #live .walk { color: var(--fg-dim); }
+  #live .transport { color: var(--ok); font-weight: 600; }
+  #live .parallel { color: var(--purple); font-weight: 600; }
+  #live .waiting { color: var(--warn); }
+  #live .thread-read { color: var(--accent-2); }
+  #live .thread-done { color: var(--ok); }
+  #live .thread-err { color: var(--err); }
+
+  /* Output Dock */
+  .dock-tabs {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 10px;
+    margin-bottom: 12px;
+  }
+  #report, #flagged {
+    background: var(--bg-terminal);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+    min-height: 120px;
+    max-height: 360px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    font: 12.5px/1.55 var(--mono);
+  }
+  #flagged { color: var(--warn); font-size: 12px; }
+  .followup-row { display: flex; gap: 10px; align-items: flex-end; }
+  .followup-row textarea { flex: 1; }
+  .sweep-note {
+    font-size: 12px;
+    color: var(--fg-dim);
+    padding: 10px 12px;
+    background: var(--bg-input);
+    border: 1px dashed var(--border);
+    border-radius: 8px;
+  }
+
+  /* ==================== Runs & History View ==================== */
+  .runs-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+  .runs-table th {
+    text-align: left;
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.7px;
+    color: var(--fg-dim);
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  .runs-table td {
+    padding: 11px 10px;
+    border-bottom: 1px solid var(--border-subtle);
+    vertical-align: middle;
+  }
+  .runs-table tr:last-child td { border-bottom: 0; }
+  .runs-table tbody tr:hover { background: rgba(255, 255, 255, 0.02); }
+  .mini-bar {
+    width: 96px;
+    height: 6px;
+    background: var(--bg-input);
+    border-radius: 999px;
+    overflow: hidden;
+    display: inline-block;
+    vertical-align: middle;
+    margin-right: 8px;
+    border: 1px solid var(--border-subtle);
+  }
+  .mini-bar > i { display: block; height: 100%; background: var(--accent); }
+  .row-actions { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
+  .empty-row { text-align: center; color: var(--fg-dim); padding: 28px 12px !important; }
+
+  /* ==================== Responsive ==================== */
+  @media (max-width: 1024px) {
+    .topbar { grid-template-columns: 1fr auto; }
+    .topbar-right { grid-column: 1 / -1; justify-content: space-between; }
+    .preset-grid { grid-template-columns: repeat(2, 1fr); }
+    .two-col { grid-template-columns: 1fr; }
+    .toggle-list { grid-template-columns: 1fr; }
+    .grid4 { grid-template-columns: repeat(2, 1fr); }
+  }
+  @media (max-width: 640px) {
+    main { padding: 14px 12px 120px; }
+    .preset-grid, .grid2, .grid3, .grid4 { grid-template-columns: 1fr; }
+    .log-search { width: 140px; }
+  }
 </style>
 </head>
 <body>
-<header>
-  <span class="tag">read-only enumeration agent</span>
-  <h1><img src="/logo.png" alt="" width="30" height="30" style="vertical-align:-6px;margin-right:6px"/>CredShrike · agent console</h1>
-  <span class="tag right">local only · audit in runs/<span id="runBadgeWrap"></span></span>
+
+<header class="topbar">
+  <div class="brand">
+    <img class="brand-logo" src="/logo.png" alt="CredShrike logo" width="34" height="34"/>
+    <div class="brand-text">
+      <div class="brand-title">
+        <span>CredShrike</span>
+        <span class="trust-pill">● Read-Only</span>
+      </div>
+      <div class="brand-sub">SMB enumeration &amp; credential discovery · local 127.0.0.1</div>
+    </div>
+  </div>
+
+  <nav class="nav-tabs" aria-label="Workspace navigation">
+    <button type="button" class="nav-tab active" data-view="configure">Configure</button>
+    <button type="button" class="nav-tab" data-view="monitor">
+      <span id="navPulse" class="pulse-dot hidden"></span>
+      <span>Live Monitor</span>
+    </button>
+    <button type="button" class="nav-tab" data-view="history">
+      <span>Runs &amp; History</span>
+      <span id="historyCount" class="nav-count">0</span>
+    </button>
+  </nav>
+
+  <div class="topbar-right">
+    <span id="runBadgeWrap"></span>
+    <a id="topReportBtn" class="btn btn-ok btn-sm hidden" href="#" target="_blank">Open Report ↗</a>
+  </div>
 </header>
+
 <main>
-  <!-- ==================== left: setup (symmetric 2-col form) ============ -->
-  <section class="panel" id="setup">
-    <h2>New run</h2>
-    <div class="grid2">
-      <div class="field"><label>Preset</label>
-        <select id="preset">
-          <option value="domain">domain — sweep every computer (default)</option>
-          <option value="host">host — explicit host(s), review every file</option>
-          <option value="regex-sweep">regex-sweep — fast regex triage + AI judgment</option>
-          <option value="custom">custom goal</option>
+  <!-- ======================================================================
+       VIEW 1: CONFIGURE
+       ====================================================================== -->
+  <section id="view-configure" class="view">
+
+    <!-- Card 1: Mission & Scope -->
+    <div class="card">
+      <div class="card-head">
+        <h2 class="card-title">1 · Mission &amp; Scope</h2>
+        <span class="card-sub">Choose a sweep preset and define target scope</span>
+      </div>
+
+      <!-- Hidden canonical select kept synced with visual preset cards -->
+      <select id="preset" class="hidden" aria-label="Preset">
+        <option value="domain" selected>domain — sweep every computer (default)</option>
+        <option value="host">host — explicit host(s), review every file</option>
+        <option value="regex-sweep">regex-sweep — fast regex triage + AI judgment</option>
+        <option value="custom">custom goal</option>
+      </select>
+
+      <div class="preset-grid" id="presetCards">
+        <button type="button" class="preset-card active" data-preset="domain">
+          <div class="preset-top"><span class="preset-name">Domain Sweep</span><span class="preset-tag">default</span></div>
+          <div class="preset-desc">Enumerate all AD computers, sweep every share, merge credentials.</div>
+        </button>
+        <button type="button" class="preset-card" data-preset="host">
+          <div class="preset-top"><span class="preset-name">Host Sweep</span><span class="preset-tag">targeted</span></div>
+          <div class="preset-desc">Full-content LLM review of explicit host(s) with parallel reads.</div>
+        </button>
+        <button type="button" class="preset-card" data-preset="regex-sweep">
+          <div class="preset-top"><span class="preset-name">Regex Sweep</span><span class="preset-tag">fast</span></div>
+          <div class="preset-desc">Snaffler triage + regex pattern scan, AI judges hits and exposure.</div>
+        </button>
+        <button type="button" class="preset-card" data-preset="custom">
+          <div class="preset-top"><span class="preset-name">Custom Goal</span><span class="preset-tag">interactive</span></div>
+          <div class="preset-desc">Freeform read-only agent loop driven by your custom instructions.</div>
+        </button>
+      </div>
+
+      <div class="grid3">
+        <div class="field" id="dcFieldWrap">
+          <label for="dc">DC <span class="label-hint">domain queries</span></label>
+          <input id="dc" class="mono-input" placeholder="dc01.corp.local"/>
+        </div>
+        <div class="field" id="sourceFieldWrap">
+          <label for="domainSource">Directory source</label>
+          <select id="domainSource">
+            <option value="adws">ADWS — net.tcp 9389</option>
+            <option value="ldap">LDAP — port 389</option>
+            <option value="auto">Auto (LDAP fallback)</option>
+          </select>
+        </div>
+        <div class="field" id="hostFieldWrap">
+          <label for="host">Host(s) <span class="label-hint">comma-sep · empty = all</span></label>
+          <input id="host" class="mono-input" placeholder="filesrv01.corp.local"/>
+        </div>
+        <div class="field full" id="goalWrap">
+          <label for="goal" id="goalLabel">Focus (optional — extra instructions for the analysis)</label>
+          <textarea id="goal" placeholder="e.g. only password-type credentials; flag anything HR related"></textarea>
+        </div>
+      </div>
+    </div>
+
+    <!-- Row 2: Target Auth & LLM Provider -->
+    <div class="two-col">
+      <!-- Card 2: Target Credentials & Pivot -->
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">2 · Target Auth &amp; Pivot</h2>
+          <span class="card-sub">Credentials stay in memory on this machine</span>
+        </div>
+
+        <select id="authType" class="hidden" aria-label="Auth type">
+          <option value="password" selected>password</option>
+          <option value="ntlm">ntlm</option>
+          <option value="aes">aes</option>
+          <option value="ticket">ticket</option>
         </select>
+        <div class="seg" id="authSeg">
+          <button type="button" class="seg-btn active" data-auth="password">Password</button>
+          <button type="button" class="seg-btn" data-auth="ntlm">NTLM Hash</button>
+          <button type="button" class="seg-btn" data-auth="aes">AES Key</button>
+          <button type="button" class="seg-btn" data-auth="ticket">Ticket</button>
+        </div>
+
+        <div class="grid2">
+          <div class="field">
+            <label for="username">Username</label>
+            <input id="username" class="mono-input" placeholder="svc-scan" autocomplete="off"/>
+          </div>
+          <div class="field">
+            <label for="domain">Domain</label>
+            <input id="domain" class="mono-input" placeholder="corp.local" autocomplete="off"/>
+          </div>
+        </div>
+
+        <div id="authFields" style="margin-top:12px">
+          <div id="f_password" class="grid2">
+            <div class="field full">
+              <label for="password">Password</label>
+              <div class="input-wrap">
+                <input id="password" type="password" placeholder="••••••••••••" autocomplete="off"/>
+                <button type="button" class="eye-btn" data-toggle-pw="password" title="Show/hide password">👁</button>
+              </div>
+            </div>
+          </div>
+          <div id="f_ntlm" class="grid2 hidden">
+            <div class="field full">
+              <label for="hashes">Hashes <span class="label-hint">LM:NT</span></label>
+              <input id="hashes" class="mono-input" placeholder=":31d6cfe0d16ae931b73c59d7e0c089c0" autocomplete="off"/>
+            </div>
+          </div>
+          <div id="f_aes" class="grid2 hidden">
+            <div class="field">
+              <label for="aesKey">AES key <span class="label-hint">hex</span></label>
+              <input id="aesKey" class="mono-input" placeholder="256-bit or 128-bit hex key" autocomplete="off"/>
+            </div>
+            <div class="field">
+              <label for="kdc">KDC <span class="label-hint">required for Kerberos</span></label>
+              <input id="kdc" class="mono-input" placeholder="dc01.corp.local"/>
+            </div>
+          </div>
+          <div id="f_ticket" class="grid2 hidden">
+            <div class="field full">
+              <label for="ticket">Ticket file <span class="label-hint">.ccache / .kirbi</span></label>
+              <input id="ticket" class="mono-input" placeholder="C:\path\to\user.ccache"/>
+            </div>
+          </div>
+        </div>
+
+        <div class="sub-divider">Network Pivot (optional)</div>
+        <div class="field">
+          <label for="socksProxy">SOCKS proxy <span class="label-hint">SMB/LDAP/ADWS only · LLM stays direct</span></label>
+          <input id="socksProxy" class="mono-input" placeholder="socks5h://127.0.0.1:1080"/>
+        </div>
       </div>
-      <div class="field"><label>Directory source</label>
-        <select id="domainSource">
-          <option value="adws">adws — net.tcp 9389</option>
-          <option value="ldap">ldap — 389</option>
-          <option value="auto">auto (LDAP fallback)</option>
-        </select>
-      </div>
-      <div class="field full" id="goalWrap"><label id="goalLabel">Goal</label>
-        <textarea id="goal" placeholder="audit the IT share for credentials and weak ACLs"></textarea>
-      </div>
-      <div class="field"><label>Host(s) — comma sep · empty = all</label>
-        <input id="host" placeholder="filesrv01.corp.local"/></div>
-      <div class="field"><label>DC (domain queries)</label>
-        <input id="dc" placeholder="dc01.corp.local"/></div>
-      <div class="field"><label>Auth type</label>
-        <select id="authType">
-          <option>password</option><option>ntlm</option><option>aes</option><option>ticket</option>
-        </select>
-      </div>
-      <div class="field"><label>Model</label><input id="model" placeholder="claude-opus-5"/></div>
-      <div class="field"><label>Username</label><input id="username" placeholder="svc-scan"/></div>
-      <div class="field"><label>Domain</label><input id="domain" placeholder="corp.local"/></div>
-      <div class="field"><label>API protocol</label>
-        <select id="apiProtocol">
+
+      <!-- Card 3: LLM Provider -->
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">3 · LLM Provider</h2>
+          <span class="card-sub">Anthropic Messages or OpenAI-compatible endpoints</span>
+        </div>
+
+        <select id="apiProtocol" class="hidden" aria-label="API protocol">
           <option value="anthropic" selected>anthropic — Messages API (default)</option>
           <option value="openai">openai — /v1/chat/completions (Ollama/vLLM/…)</option>
-        </select></div>
-      <div class="field"><label>API endpoint (optional)</label>
-        <input id="apiBaseUrl" placeholder="https://api.deepseek.com/anthropic"/></div>
-      <div class="field"><label>API key (optional — else ANTHROPIC_API_KEY)</label>
-        <input id="apiKey" type="password" placeholder="sk-..."/></div>
-      <div class="field"><label>SOCKS proxy (optional — SMB/LDAP/ADWS only, LLM direct)</label>
-        <input id="socksProxy" placeholder="socks5h://127.0.0.1:1080"/></div>
-      <div class="field"><label>LLM proxy (optional — AI calls only)</label>
-        <input id="llmProxy" placeholder="http://proxy:8080"/></div>
-      <div class="field" style="flex-direction:row;align-items:center;gap:8px">
-        <input type="checkbox" id="debugMode" style="width:auto"/>
-        <label style="margin:0" for="debugMode">Debug — show FULL tool results
-          (verify adws/ldap via "source", inspect dump pages)</label>
+        </select>
+        <div class="seg" id="protoSeg">
+          <button type="button" class="seg-btn active" data-proto="anthropic">Anthropic Messages API</button>
+          <button type="button" class="seg-btn" data-proto="openai">OpenAI-Compatible (/v1)</button>
+        </div>
+
+        <div class="grid2">
+          <div class="field">
+            <label for="model">Model</label>
+            <input id="model" class="mono-input" placeholder="claude-opus-5"/>
+          </div>
+          <div class="field">
+            <label for="apiKey">API key <span class="label-hint">else ANTHROPIC_API_KEY</span></label>
+            <div class="input-wrap">
+              <input id="apiKey" type="password" placeholder="sk-..." autocomplete="off"/>
+              <button type="button" class="eye-btn" data-toggle-pw="apiKey" title="Show/hide API key">👁</button>
+            </div>
+          </div>
+          <div class="field full">
+            <label for="apiBaseUrl">API endpoint <span class="label-hint">optional override</span></label>
+            <input id="apiBaseUrl" class="mono-input" placeholder="https://api.deepseek.com/anthropic"/>
+          </div>
+          <div class="field full">
+            <label for="llmProxy">LLM proxy <span class="label-hint">AI HTTP calls only · independent of SOCKS</span></label>
+            <input id="llmProxy" class="mono-input" placeholder="http://proxy:8080"/>
+          </div>
+        </div>
       </div>
     </div>
 
-    <div id="authFields">
-      <div id="f_password" class="grid2">
-        <div class="field full"><label>Password</label><input id="password" type="password"/></div>
+    <!-- Card 4: Engine, Privacy & Guardrails -->
+    <div class="card">
+      <div class="card-head">
+        <h2 class="card-title">4 · Engine, Privacy &amp; Guardrails</h2>
+        <div class="summary-pills" id="cfgSummaryPills"></div>
       </div>
-      <div id="f_ntlm" class="grid2 hidden">
-        <div class="field full"><label>Hashes LM:NT</label><input id="hashes" placeholder=":31d6cfe0..."/></div>
+
+      <div class="subtabs" id="advTabs">
+        <button type="button" class="subtab active" data-adv="analysis">Analysis &amp; Streaming</button>
+        <button type="button" class="subtab" data-adv="privacy">Privacy Masking (PasteGuard)</button>
+        <button type="button" class="subtab" data-adv="redaction">Redaction &amp; Read Gate</button>
+        <button type="button" class="subtab" data-adv="limits">Limits &amp; Budgets</button>
       </div>
-      <div id="f_aes" class="grid2 hidden">
-        <div class="field"><label>AES key (hex)</label><input id="aesKey"/></div>
-        <div class="field"><label>KDC (optional)</label><input id="kdc"/></div>
+
+      <!-- Tab 1: Analysis & Streaming (must precede limits & budgets in DOM) -->
+      <div id="adv-analysis" class="subpane">
+        <div class="grid2">
+          <div class="field">
+            <label for="analysisMode">Analysis mode</label>
+            <select id="analysisMode">
+              <option value="stream" selected>stream — pipelined walkers + per-share LLM thread (default)</option>
+              <option value="batch">batch — dump then analyze (auto-split)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="maxConcurrentLlm">Concurrent LLM requests <span class="label-hint">stream semaphore</span></label>
+            <input id="maxConcurrentLlm" type="number" min="1" placeholder="4"/>
+          </div>
+        </div>
+
+        <div class="toggle-list">
+          <label class="toggle-row" for="analysisTriage">
+            <div class="toggle-copy">
+              <span class="toggle-title">Snaffler 4-layer triage</span>
+              <span class="toggle-desc">Discard junk, report artifacts unread, stream relay files to LLM (implies stream mode).</span>
+            </div>
+            <span class="switch">
+              <input type="checkbox" id="analysisTriage" checked/>
+              <span class="switch-track"></span>
+            </span>
+          </label>
+
+          <label class="toggle-row" for="streamMode">
+            <div class="toggle-copy">
+              <span class="toggle-title">Stream tokens (SSE)</span>
+              <span class="toggle-desc">Live token echo; falls back automatically if the endpoint rejects streaming.</span>
+            </div>
+            <span class="switch">
+              <input type="checkbox" id="streamMode" checked/>
+              <span class="switch-track"></span>
+            </span>
+          </label>
+
+          <label class="toggle-row" for="promptCache">
+            <div class="toggle-copy">
+              <span class="toggle-title">Prompt caching (cache_control)</span>
+              <span class="toggle-desc">Reuse provider prefill on identical prefixes (~0.1x input); auto-disables if unsupported.</span>
+            </div>
+            <span class="switch">
+              <input type="checkbox" id="promptCache" checked/>
+              <span class="switch-track"></span>
+            </span>
+          </label>
+
+          <label class="toggle-row" for="debugMode">
+            <div class="toggle-copy">
+              <span class="toggle-title">Debug mode</span>
+              <span class="toggle-desc">Record full tool results in the report Debug tab and verify ADWS/LDAP transport.</span>
+            </div>
+            <span class="switch">
+              <input type="checkbox" id="debugMode"/>
+              <span class="switch-track"></span>
+            </span>
+          </label>
+        </div>
       </div>
-      <div id="f_ticket" class="grid2 hidden">
-        <div class="field full"><label>Ticket file (.ccache / .kirbi)</label><input id="ticket"/></div>
+
+      <!-- Tab 2: Privacy Masking (PasteGuard) -->
+      <div id="adv-privacy" class="subpane hidden">
+        <div class="toggle-list">
+          <label class="toggle-row" for="maskPii">
+            <div class="toggle-copy">
+              <span class="toggle-title">Mask PII before LLM</span>
+              <span class="toggle-desc">Emails, usernames, IPs, phones, cards, IBANs, VAT — restored in the report.</span>
+            </div>
+            <span class="switch">
+              <input type="checkbox" id="maskPii" checked/>
+              <span class="switch-track"></span>
+            </span>
+          </label>
+
+          <label class="toggle-row" for="maskSecrets">
+            <div class="toggle-copy">
+              <span class="toggle-title">Mask secrets before LLM</span>
+              <span class="toggle-desc">API keys, JWTs, private keys, passwords, DSNs — restored in the report.</span>
+            </div>
+            <span class="switch">
+              <input type="checkbox" id="maskSecrets" checked/>
+              <span class="switch-track"></span>
+            </span>
+          </label>
+
+          <label class="toggle-row" for="useSurrogates">
+            <div class="toggle-copy">
+              <span class="toggle-title">Same-length pseudonyms</span>
+              <span class="toggle-desc">Use natural surrogates (<code>Amber Scott</code>, <code>Xkqmbn7314#</code>) instead of visible placeholders.</span>
+            </div>
+            <span class="switch">
+              <input type="checkbox" id="useSurrogates" checked/>
+              <span class="switch-track"></span>
+            </span>
+          </label>
+
+          <label class="toggle-row" for="maskSemantic">
+            <div class="toggle-copy">
+              <span class="toggle-title">Semantic PII (GLiNER)</span>
+              <span class="toggle-desc">Detect person names &amp; addresses; needs <code>credshrike[semantic]</code> (downloads ~1.1 GB model).</span>
+            </div>
+            <span class="switch">
+              <input type="checkbox" id="maskSemantic"/>
+              <span class="switch-track"></span>
+            </span>
+          </label>
+
+          <label class="toggle-row" for="noMaskRestore">
+            <div class="toggle-copy">
+              <span class="toggle-title">Keep placeholders (no restore)</span>
+              <span class="toggle-desc">Maximum privacy: leave masked surrogates/placeholders in the final HTML report.</span>
+            </div>
+            <span class="switch">
+              <input type="checkbox" id="noMaskRestore"/>
+              <span class="switch-track"></span>
+            </span>
+          </label>
+        </div>
+
+        <div class="grid3">
+          <div class="field">
+            <label for="surrogateStyle">Pseudonym style</label>
+            <select id="surrogateStyle">
+              <option value="name" selected>name — realistic names (initials kept)</option>
+              <option value="syllable">syllable — pronounceable filler</option>
+              <option value="masked">masked — Xxxx / 0000</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="emailDomain">Masked email domain</label>
+            <input id="emailDomain" class="mono-input" value="corp.local"/>
+          </div>
+          <div class="field">
+            <label for="netbiosDomain">Masked NetBIOS domain</label>
+            <input id="netbiosDomain" class="mono-input" value="corp"/>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 3: Redaction & Read Gate -->
+      <div id="adv-redaction" class="subpane hidden">
+        <div class="grid3">
+          <div class="field">
+            <label for="readGate">Read gate</label>
+            <select id="readGate">
+              <option value="">policy default</option>
+              <option value="none">none</option>
+              <option value="ai">ai (token est.)</option>
+              <option value="size">size (real size)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="gateValue">Gate threshold <span class="label-hint">tokens / MiB</span></label>
+            <input id="gateValue" type="number" placeholder="8192 or 5"/>
+          </div>
+          <div class="field">
+            <label for="concurrency">SMB concurrency <span class="label-hint">parallel reads</span></label>
+            <input id="concurrency" type="number" min="1" value="10"/>
+          </div>
+          <div class="field">
+            <label for="contextLimit">Context limit <span class="label-hint">tokens · 0 = off</span></label>
+            <input id="contextLimit" type="number" placeholder="128000"/>
+          </div>
+          <div class="field">
+            <label for="computersFilter">LDAP computer filter <span class="label-hint">domain sweep</span></label>
+            <input id="computersFilter" class="mono-input" placeholder="(operatingSystem=*Server*)"/>
+          </div>
+          <div class="field">
+            <label for="maxHosts">Max hosts <span class="label-hint">0 = all</span></label>
+            <input id="maxHosts" type="number" min="0" placeholder="0"/>
+          </div>
+          <div class="field full">
+            <label for="redact">Redact literals <span class="label-hint">comma-separated strings masked before LLM</span></label>
+            <input id="redact" class="mono-input" placeholder="ProjectX,10.0.0.5"/>
+          </div>
+          <div class="field full">
+            <label for="redactPatterns">Redact regex <span class="label-hint">one per line</span></label>
+            <textarea id="redactPatterns" placeholder="password\s*=\s*(\S+)"></textarea>
+          </div>
+          <div class="field full">
+            <label for="skipExts">Skip extensions <span class="label-hint">comma-separated · type 'none' to read all</span></label>
+            <input id="skipExts" class="mono-input" value=".rar,.7z,.zip,.exe,.msi,.dll,.iso,.vhd,.vhdx,.vmdk,.img,.wim,.mp3,.mp4,.avi,.mkv,.wav,.jpg,.jpeg,.png,.gif,.bmp,.ico,.svg,.doc,.xls,.ppt,.pst,.ost,.ttf,.otf,.woff,.fon,.cab,.msu,.appx,.jar,.war,.db,.sqlite,.mdf,.ndf,.psd,.ai"/>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 4: limits & budgets -->
+      <div id="adv-limits" class="subpane hidden">
+        <div class="card-sub">
+          Configure <strong>limits &amp; budgets</strong> — budgets default OFF for deterministic domain/host sweeps; empty fields keep the policy or built-in defaults.
+        </div>
+
+        <div class="field">
+          <label for="policyPath">Policy YAML path <span class="label-hint">optional base config</span></label>
+          <input id="policyPath" class="mono-input" placeholder="policy.yaml"/>
+        </div>
+
+        <div class="limits-group-title">Per-Call Caps</div>
+        <div class="grid3">
+          <div class="field">
+            <label for="maxFileKb">Read bytes per call <span class="label-hint">KiB</span></label>
+            <input id="maxFileKb" type="number" placeholder="256"/>
+          </div>
+          <div class="field">
+            <label for="resultCharCap">Tool result chars / call</label>
+            <input id="resultCharCap" type="number" placeholder="8192"/>
+          </div>
+          <div class="field">
+            <label for="maxEntries">Max directory entries</label>
+            <input id="maxEntries" type="number" placeholder="500"/>
+          </div>
+        </div>
+
+        <div class="limits-group-title">Full-Mode Dump Caps</div>
+        <div class="grid3">
+          <div class="field">
+            <label for="dumpPerFileKb">Head per file <span class="label-hint">KiB</span></label>
+            <input id="dumpPerFileKb" type="number" placeholder="16"/>
+          </div>
+          <div class="field">
+            <label for="dumpMaxFiles">Max files per share</label>
+            <input id="dumpMaxFiles" type="number" placeholder="500"/>
+          </div>
+          <div class="field">
+            <label for="dumpDepth">Dump depth <span class="label-hint">dirs</span></label>
+            <input id="dumpDepth" type="number" placeholder="6"/>
+          </div>
+        </div>
+
+        <div class="limits-group-title">Run Budgets (off by default for domain/host)</div>
+        <div class="grid3">
+          <div class="field">
+            <label for="maxReadMiB">Total read per run <span class="label-hint">MiB</span></label>
+            <input id="maxReadMiB" type="number" placeholder="off for sweeps"/>
+          </div>
+          <div class="field">
+            <label for="maxToolCalls">Max tool calls / run</label>
+            <input id="maxToolCalls" type="number" placeholder="off (100 agent)"/>
+          </div>
+          <div class="field">
+            <label for="wallClock">Wall clock <span class="label-hint">seconds</span></label>
+            <input id="wallClock" type="number" placeholder="off (1800 agent)"/>
+          </div>
+        </div>
+
+        <div class="limits-group-title">Regex-Sweep Scan Caps</div>
+        <div class="grid2">
+          <div class="field">
+            <label for="scanMaxFiles">Scan: max files</label>
+            <input id="scanMaxFiles" type="number" placeholder="200"/>
+          </div>
+          <div class="field">
+            <label for="scanMaxFileKb">Scan: bytes per file <span class="label-hint">KiB</span></label>
+            <input id="scanMaxFileKb" type="number" placeholder="64"/>
+          </div>
+        </div>
       </div>
     </div>
 
-    <details>
-      <summary>analysis &amp; LLM — defaults: stream + Snaffler triage, 4 concurrent (open to change)</summary>
-      <div class="grid2">
-        <div class="field"><label>Analysis mode</label>
-          <select id="analysisMode">
-            <option value="stream" selected>stream — walk + one LLM thread per share (pipelined, default)</option>
-            <option value="batch">batch — dump then analyze (auto-split)</option>
-          </select></div>
-        <div class="field"><label>Concurrent LLM requests (stream)</label>
-          <input id="maxConcurrentLlm" type="number" placeholder="4"/></div>
-        <div class="field" style="flex-direction:row;align-items:center;gap:8px">
-          <input type="checkbox" id="analysisTriage" style="width:auto" checked/>
-          <label style="margin:0" for="analysisTriage">Snaffler triage — decide which files
-            the LLM reads (junk discarded, artifacts reported unread, relay → LLM).
-            Implies stream mode</label>
-        </div>
-        <div class="field" style="flex-direction:row;align-items:center;gap:8px">
-          <input type="checkbox" id="streamMode" style="width:auto" checked/>
-          <label style="margin:0" for="streamMode">Stream tokens (SSE) — live output;
-            auto-fallback to a plain request if the endpoint rejects it</label>
-        </div>
-        <div class="field" style="flex-direction:row;align-items:center;gap:8px">
-          <input type="checkbox" id="promptCache" style="width:auto" checked/>
-          <label style="margin:0" for="promptCache">Prompt caching (cache_control) —
-            reuse provider-side prefill for identical prefixes; transparent, and
-            auto-disabled if the endpoint rejects it</label>
-        </div>
-      </div>
-    </details>
-
-    <details>
-      <summary>privacy masking (PasteGuard) — PII &amp; secrets masked by default (open to change)</summary>
-      <div class="grid2">
-        <div class="field" style="flex-direction:row;align-items:center;gap:8px">
-          <input type="checkbox" id="maskPii" style="width:auto" checked/>
-          <label style="margin:0" for="maskPii">Mask PII before sending to the LLM
-            — emails, usernames, IPs, phones, cards, IBANs, VAT</label>
-        </div>
-        <div class="field" style="flex-direction:row;align-items:center;gap:8px">
-          <input type="checkbox" id="maskSecrets" style="width:auto" checked/>
-          <label style="margin:0" for="maskSecrets">Mask secrets before sending to the LLM
-            — API keys, JWTs, private keys, passwords (restored in the report)</label>
-        </div>
-        <div class="field" style="flex-direction:row;align-items:center;gap:8px">
-          <input type="checkbox" id="maskSemantic" style="width:auto"/>
-          <label style="margin:0" for="maskSemantic">Semantic PII (GLiNER) —
-            names &amp; addresses too; needs <code>pip install gliner</code>,
-            downloads the model on first use (slow)</label>
-        </div>
-        <div class="field" style="flex-direction:row;align-items:center;gap:8px">
-          <input type="checkbox" id="useSurrogates" style="width:auto" checked/>
-          <label style="margin:0" for="useSurrogates">Same-length pseudonyms for names &amp;
-            passwords (e.g. <code>Amber Scott</code>, <code>Xkqmbn7314#</code>) instead
-            of visible placeholders — restored in the report</label>
-        </div>
-        <div class="field"><label>Pseudonym style</label>
-          <select id="surrogateStyle">
-            <option value="name" selected>name — real-looking names (initials kept)</option>
-            <option value="syllable">syllable — pronounceable filler</option>
-            <option value="masked">masked — Xxxx / 0000</option>
-          </select></div>
-        <div class="field"><label>Masked email domain</label>
-          <input id="emailDomain" value="corp.local"/></div>
-        <div class="field"><label>Masked NetBIOS domain (DOMAIN\user)</label>
-          <input id="netbiosDomain" value="corp"/></div>
-        <div class="field" style="flex-direction:row;align-items:center;gap:8px">
-          <input type="checkbox" id="noMaskRestore" style="width:auto"/>
-          <label style="margin:0" for="noMaskRestore">Do NOT restore masked values in the
-            output (maximum privacy — placeholders stay in the report)</label>
-        </div>
-      </div>
-    </details>
-    <details>
-      <summary>advanced — read gate &amp; redaction</summary>
-      <div class="grid2" style="margin-top:10px">
-        <div class="field"><label>Read gate</label>
-          <select id="readGate"><option value="">policy default</option>
-            <option value="none">none</option><option value="ai">ai (token est.)</option>
-            <option value="size">size (real size)</option></select></div>
-        <div class="field"><label>Gate value (tokens / MB)</label><input id="gateValue"/></div>
-        <div class="field full"><label>Redact literals — comma separated</label>
-          <input id="redact" placeholder="ProjectX,10.0.0.5"/></div>
-        <div class="field full"><label>Redact regex — one per line</label>
-          <textarea id="redactPatterns" placeholder="password\s*=\s*(\S+)"></textarea></div>
-        <div class="field full"><label>Context limit (tokens — 0 = off; GLM ≈ 128000; auto-compacts old tool results at 75%)</label>
-          <input id="contextLimit" type="number" placeholder="128000"/></div>
-        <div class="field"><label>Computers LDAP filter (full-domain, optional)</label>
-          <input id="computersFilter" placeholder="(operatingSystem=*Server*)"/></div>
-        <div class="field"><label>Max hosts (full-domain, 0 = all)</label>
-          <input id="maxHosts" type="number" placeholder="0"/></div>
-        <div class="field"><label>Concurrency (parallel file reads, 1 = sequential)</label>
-          <input id="concurrency" type="number" value="10"/></div>
-        <div class="field full"><label>Skip extensions (comma sep; 'none' to read all)</label>
-          <input id="skipExts" value=".rar,.7z,.zip,.exe,.msi,.dll,.iso,.vhd,.vhdx,.vmdk,.img,.wim,.mp3,.mp4,.avi,.mkv,.wav,.jpg,.jpeg,.png,.gif,.bmp,.ico,.svg,.doc,.xls,.ppt,.pst,.ost,.ttf,.otf,.woff,.fon,.cab,.msu,.appx,.jar,.war,.db,.sqlite,.mdf,.ndf,.psd,.ai"/></div>
-      </div>
-    </details>
-
-    <details>
-      <summary>limits &amp; budgets (advanced — budgets default OFF for domain/host sweeps; empty = off / policy default)</summary>
-      <div class="grid2" style="margin-top:10px">
-        <div class="field full"><label>Policy YAML path (optional)</label>
-          <input id="policyPath" placeholder="policy.yaml"/></div>
-        <div class="field"><label>Read bytes per call (KiB)</label>
-          <input id="maxFileKb" type="number" placeholder="256"/></div>
-        <div class="field"><label>Tool result chars per call</label>
-          <input id="resultCharCap" type="number" placeholder="8192"/></div>
-        <div class="field"><label>Full-mode head per file (KiB)</label>
-          <input id="dumpPerFileKb" type="number" placeholder="16"/></div>
-        <div class="field"><label>Max files per share</label>
-          <input id="dumpMaxFiles" type="number" placeholder="500"/></div>
-        <div class="field"><label>Dump depth (dirs)</label>
-          <input id="dumpDepth" type="number" placeholder="6"/></div>
-        <div class="field"><label>Total read per run (MiB)</label>
-          <input id="maxReadMiB" type="number" placeholder="off for domain/host sweeps"/></div>
-        <div class="field"><label>Max tool calls per run</label>
-          <input id="maxToolCalls" type="number" placeholder="off for sweeps; 100 agent-driven"/></div>
-        <div class="field"><label>Wall clock (seconds)</label>
-          <input id="wallClock" type="number" placeholder="off for sweeps; 1800 agent-driven"/></div>
-        <div class="field"><label>Max directory entries</label>
-          <input id="maxEntries" type="number" placeholder="500"/></div>
-        <div class="field"><label>Scan: max files</label>
-          <input id="scanMaxFiles" type="number" placeholder="200"/></div>
-        <div class="field"><label>Scan: bytes per file (KiB)</label>
-          <input id="scanMaxFileKb" type="number" placeholder="64"/></div>
-      </div>
-    </details>
-
-    <div class="field" style="flex-direction:row;align-items:center;gap:8px">
-      <label style="margin:0;min-width:0">Resume run</label>
-      <select id="resumeRun" style="flex:1"><option value="">— new run —</option></select>
-      <button id="refreshRuns" type="button" style="width:auto;padding:4px 10px">⟳</button>
+    <div id="resumeHint" class="resume-banner hidden">
+      Resuming reuses the sweep parameters saved in the run manifest; credentials still come from this form. Coverage-shaping parameter changes are rejected.
     </div>
-    <div class="hint" id="resumeHint" style="display:none">
-      Resuming reuses the sweep parameters saved in the run manifest; credentials
-      still come from this form. Coverage-shaping changes are rejected.</div>
-    <button id="startBtn">Start run</button>
-    <div class="hint">Credentials stay on this machine · server binds 127.0.0.1</div>
   </section>
 
-  <!-- ==================== right: monitor (symmetric blocks) ============== -->
-  <section class="panel" id="monitor">
-    <h2>Run monitor <span id="ctxLine" class="tag" style="text-transform:none"></span></h2>
-    <div id="empty">No run yet — configure on the left and press Start.</div>
-    <div id="runView" class="hidden" style="display:flex;flex-direction:column;flex:1;min-height:0">
-      <div class="kv" id="kv"></div>
-      <div class="bar"><i id="budgetBar"></i></div>
-      <button class="secondary hidden" id="showMoreBtn"
-              style="margin:6px 0">▲ show more (0 older)</button>
-      <div id="logTabs" class="hidden">
-        <button class="logtab active" data-tab="all">全部</button>
-        <button class="logtab" data-tab="walk">Walking/SMB</button>
-        <button class="logtab" data-tab="ai">AI thread</button>
-        <span id="shareChips" style="margin-left:8px"></span>
+  <!-- ======================================================================
+       VIEW 2: LIVE MONITOR
+       ====================================================================== -->
+  <section id="view-monitor" class="view hidden">
+    <div id="empty" class="card empty-state">
+      <img src="/logo.png" alt="CredShrike"/>
+      <h3>No active run selected</h3>
+      <p>Configure a sweep or agent goal in the Configure tab, or select a previous run from Runs &amp; History.</p>
+      <div class="empty-actions">
+        <button type="button" class="btn-primary" id="goConfigureBtn">Go to Configure</button>
+        <button type="button" class="btn-secondary" id="goHistoryBtn">Browse Runs &amp; History</button>
       </div>
-      <div id="live"></div>
-      <div class="btnrow">
-        <button class="secondary" id="stopBtn">Stop</button>
-        <button class="secondary" id="followBtn">Send follow-up</button>
+    </div>
+
+    <div id="runView" class="hidden" style="display:flex;flex-direction:column;gap:16px">
+      <!-- Telemetry Card -->
+      <div class="card">
+        <div class="monitor-header">
+          <div class="monitor-title-wrap">
+            <span class="monitor-run-title" id="monitorTitle">Run monitor</span>
+            <span id="monitorStatusPill"></span>
+            <span id="monitorElapsed" class="starttime"></span>
+          </div>
+          <div class="monitor-actions">
+            <a id="reportHtmlBtn" class="btn btn-ok btn-sm hidden" href="#" target="_blank">⬇ Open HTML report</a>
+            <button type="button" class="btn-danger btn-sm hidden" id="stopBtn">■ Stop</button>
+            <button type="button" class="btn-secondary btn-sm" id="newRunFromMonitorBtn">+ New run</button>
+          </div>
+        </div>
+
+        <div id="ctxLine" class="ctx-strip">Initializing run…</div>
+        <div class="kv" id="kv"></div>
+        <div class="bar" id="budgetBarWrap"><i id="budgetBar"></i></div>
       </div>
-      <a id="reportHtmlBtn" class="htmllink hidden" href="#" target="_blank">⬇ Open HTML report</a>
-      <div class="field full" style="margin-top:2px"><label>Follow-up goal (same conversation &amp; budgets)</label>
-        <textarea id="followup"></textarea></div>
-      <div class="bottom">
-        <div class="cell"><label>Report</label><div id="report">—</div></div>
-        <div class="cell"><label>Flagged</label><div id="flagged">—</div></div>
+
+      <!-- Log Console Card -->
+      <div class="card">
+        <div class="console-toolbar">
+          <div class="console-filters">
+            <div id="logTabs" class="hidden" style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <button type="button" class="logtab active" data-tab="all">All</button>
+              <button type="button" class="logtab" data-tab="walk">Walking / SMB</button>
+              <button type="button" class="logtab" data-tab="ai">AI Thread</button>
+              <span id="shareChips" style="display:inline-flex;gap:5px;flex-wrap:wrap;margin-left:4px"></span>
+            </div>
+          </div>
+          <div class="console-tools">
+            <input id="logSearch" class="log-search" placeholder="Filter log lines…"/>
+            <button type="button" class="btn-secondary btn-sm" id="autoScrollBtn" title="Toggle auto-scroll">Auto-scroll: ON</button>
+            <span class="line-count" id="lineCount">0 lines</span>
+          </div>
+        </div>
+
+        <button type="button" class="btn-secondary btn-sm hidden" id="showMoreBtn" style="width:100%;margin-bottom:8px">▲ Show more (0 older)</button>
+        <div id="live"></div>
+      </div>
+
+      <!-- Output & Follow-up Dock -->
+      <div class="card">
+        <div class="dock-tabs">
+          <button type="button" class="subtab active" data-dock="report">Summary / Report</button>
+          <button type="button" class="subtab" data-dock="flagged">Flagged Files <span id="flaggedCount" class="pill" style="margin-left:4px">0</span></button>
+          <button type="button" class="subtab hidden" id="followupDockTab" data-dock="followup">Follow-up Goal</button>
+        </div>
+
+        <div id="dock-report">
+          <div id="report">—</div>
+        </div>
+        <div id="dock-flagged" class="hidden">
+          <div id="flagged">—</div>
+        </div>
+        <div id="dock-followup" class="hidden">
+          <div id="followupWrap">
+            <label for="followup">Follow-up goal <span class="label-hint">continues same conversation &amp; budgets</span></label>
+            <div class="followup-row">
+              <textarea id="followup" placeholder="e.g. inspect the Finance share permissions and dump scripts/"></textarea>
+              <button type="button" class="btn-primary" id="followBtn">Send follow-up</button>
+            </div>
+          </div>
+          <div id="sweepNoFollowup" class="sweep-note hidden">
+            Deterministic sweeps (domain / host) run end-to-end without an interactive loop. Start a Custom Goal run to send follow-up instructions.
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================================================================
+       VIEW 3: RUNS & HISTORY
+       ====================================================================== -->
+  <section id="view-history" class="view hidden">
+    <div class="card">
+      <div class="card-head">
+        <h2 class="card-title">Active &amp; Recent Session Runs</h2>
+        <button type="button" class="btn-secondary btn-sm" id="refreshHistoryPageBtn">⟳ Refresh</button>
+      </div>
+      <div style="overflow-x:auto">
+        <table class="runs-table">
+          <thead>
+            <tr>
+              <th>Run ID</th>
+              <th>Preset</th>
+              <th>Target</th>
+              <th>Status</th>
+              <th>Started</th>
+              <th style="text-align:right">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="sessionRunsBody">
+            <tr><td colspan="6" class="empty-row">No runs launched in this session yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2 class="card-title">Saved Sweeps on Disk (runs/)</h2>
+        <span class="card-sub">Checkpointed sweeps survive restarts — resume interrupted runs or open saved HTML reports</span>
+      </div>
+      <div style="overflow-x:auto">
+        <table class="runs-table">
+          <thead>
+            <tr>
+              <th>Run Directory</th>
+              <th>Progress</th>
+              <th>Shares</th>
+              <th>Status</th>
+              <th>Updated</th>
+              <th style="text-align:right">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="diskRunsBody">
+            <tr><td colspan="6" class="empty-row">Scanning runs/ directory…</td></tr>
+          </tbody>
+        </table>
       </div>
     </div>
   </section>
 </main>
+
+<!-- Sticky Launch Bar (visible on Configure view) -->
+<footer class="launch-bar" id="launchBar">
+  <div class="launch-inner">
+    <div class="resume-box">
+      <label for="resumeRun">Resume</label>
+      <select id="resumeRun"><option value="">— new run —</option></select>
+      <button id="refreshRuns" type="button" class="btn-secondary btn-icon" title="Refresh resumable runs">⟳</button>
+    </div>
+    <div class="launch-actions">
+      <span class="launch-note">Credentials stay local · audit in runs/</span>
+      <button id="startBtn" type="button" class="btn-primary">▶ Start run</button>
+    </div>
+  </div>
+</footer>
+
 <script>
-let runId = null, timer = null, allLines = [], visibleCount = 100;
+let runId = null, timer = null, allLines = [], visibleCount = 150;
 let allEvents = [], activeTab = 'all', activeShare = null;
+let autoScroll = true, logQuery = '', currentView = 'configure';
 
-const $ = id => document.getElementById(id);   // MUST precede all $() uses (TDZ)
+const $ = id => document.getElementById(id);
 
-$('showMoreBtn').onclick = () => { visibleCount += 500; renderLive(); };
+function esc(s) {
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
 
-$('authType').onchange = () => {
-  const t = $('authType').value;
-  for (const f of ['f_password','f_ntlm','f_aes','f_ticket']) $(f).classList.add('hidden');
-  $('f_' + t).classList.remove('hidden');
-};
-function syncGoalVisibility() {
+/* ==================== Workspace View Navigation ==================== */
+function switchView(view) {
+  currentView = view;
+  for (const v of ['configure', 'monitor', 'history']) {
+    $('view-' + v).classList.toggle('hidden', v !== view);
+  }
+  document.querySelectorAll('.nav-tab').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.view === view);
+  });
+  $('launchBar').classList.toggle('hidden', view !== 'configure');
+  if (view === 'history') loadAllHistory();
+}
+
+document.querySelectorAll('.nav-tab').forEach(btn => {
+  btn.onclick = () => switchView(btn.dataset.view);
+});
+$('goConfigureBtn').onclick = () => switchView('configure');
+$('goHistoryBtn').onclick = () => switchView('history');
+$('newRunFromMonitorBtn').onclick = () => switchView('configure');
+
+/* ==================== Preset Cards & Scope Sync ==================== */
+function syncPresetUI() {
   const preset = $('preset').value;
+  document.querySelectorAll('#presetCards .preset-card').forEach(card => {
+    card.classList.toggle('active', card.dataset.preset === preset);
+  });
   const custom = preset === 'custom';
-  // regex-sweep drives its own canned goal; domain/host take the field as
-  // an OPTIONAL focus injected into every share-analysis prompt
   $('goalWrap').style.display = preset === 'regex-sweep' ? 'none' : '';
   $('goalLabel').textContent = custom ? 'Goal' : 'Focus (optional — extra instructions for the analysis)';
   $('goal').placeholder = custom
     ? 'audit the IT share for credentials and weak ACLs'
     : 'e.g. only password-type credentials; flag anything HR related';
+  $('dcFieldWrap').classList.toggle('field-highlight', preset === 'domain');
+  $('hostFieldWrap').classList.toggle('field-highlight', preset === 'host' || preset === 'regex-sweep');
+  updateConfigSummary();
 }
-$('preset').onchange = syncGoalVisibility;
-syncGoalVisibility();   // page load: default preset (domain) shows the Focus field
 
+document.querySelectorAll('#presetCards .preset-card').forEach(card => {
+  card.onclick = () => {
+    $('preset').value = card.dataset.preset;
+    syncPresetUI();
+  };
+});
+$('preset').onchange = syncPresetUI;
+
+/* ==================== Auth Segmented Control ==================== */
+function syncAuthUI() {
+  const t = $('authType').value;
+  document.querySelectorAll('#authSeg .seg-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.auth === t);
+  });
+  for (const f of ['f_password', 'f_ntlm', 'f_aes', 'f_ticket']) $(f).classList.add('hidden');
+  $('f_' + t).classList.remove('hidden');
+}
+
+document.querySelectorAll('#authSeg .seg-btn').forEach(btn => {
+  btn.onclick = () => {
+    $('authType').value = btn.dataset.auth;
+    syncAuthUI();
+  };
+});
+$('authType').onchange = syncAuthUI;
+
+/* ==================== API Protocol Segmented Control ==================== */
+function syncProtoUI() {
+  const p = $('apiProtocol').value;
+  document.querySelectorAll('#protoSeg .seg-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.proto === p);
+  });
+  $('apiBaseUrl').placeholder = p === 'openai'
+    ? 'http://localhost:11434/v1  (include /v1)'
+    : 'https://api.deepseek.com/anthropic';
+  $('model').placeholder = p === 'openai' ? 'qwen3:14b' : 'claude-opus-5';
+}
+
+document.querySelectorAll('#protoSeg .seg-btn').forEach(btn => {
+  btn.onclick = () => {
+    $('apiProtocol').value = btn.dataset.proto;
+    syncProtoUI();
+  };
+});
+$('apiProtocol').onchange = syncProtoUI;
+
+/* ==================== Password Show/Hide Toggles ==================== */
+document.querySelectorAll('[data-toggle-pw]').forEach(btn => {
+  btn.onclick = () => {
+    const inp = $(btn.dataset.togglePw);
+    const showing = inp.type === 'text';
+    inp.type = showing ? 'password' : 'text';
+    btn.textContent = showing ? '👁' : '✕';
+  };
+});
+
+/* ==================== Advanced Config Inner Tabs ==================== */
+document.querySelectorAll('#advTabs .subtab').forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll('#advTabs .subtab').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    for (const name of ['analysis', 'privacy', 'redaction', 'limits']) {
+      $('adv-' + name).classList.toggle('hidden', name !== btn.dataset.adv);
+    }
+  };
+});
+
+function updateConfigSummary() {
+  const pills = [];
+  const triage = $('analysisTriage').checked;
+  const mode = triage ? 'stream' : $('analysisMode').value;
+  pills.push(`<span class="pill on">${mode}${triage ? ' + triage' : ''}</span>`);
+  const maskParts = [];
+  if ($('maskPii').checked) maskParts.push('PII');
+  if ($('maskSecrets').checked) maskParts.push('Secrets');
+  if ($('maskSemantic').checked) maskParts.push('GLiNER');
+  pills.push(maskParts.length
+    ? `<span class="pill ok">PasteGuard: ${maskParts.join('+')}</span>`
+    : `<span class="pill warn">Masking OFF</span>`);
+  const isSweep = ['domain', 'host'].includes($('preset').value);
+  const hasCap = $('maxReadMiB').value || $('maxToolCalls').value || $('wallClock').value;
+  pills.push(isSweep && !hasCap
+    ? `<span class="pill">Budgets: OFF (sweep)</span>`
+    : `<span class="pill">Budgets: ${hasCap ? 'Custom' : 'Default'}</span>`);
+  if ($('debugMode').checked) pills.push(`<span class="pill warn">Debug ON</span>`);
+  $('cfgSummaryPills').innerHTML = pills.join('');
+}
+
+for (const id of ['analysisMode', 'analysisTriage', 'maskPii', 'maskSecrets', 'maskSemantic',
+                  'debugMode', 'maxReadMiB', 'maxToolCalls', 'wallClock']) {
+  $(id).addEventListener('change', updateConfigSummary);
+}
+
+/* ==================== Monitor Output Dock Tabs ==================== */
+function switchDock(name) {
+  document.querySelectorAll('.dock-tabs .subtab').forEach(b => {
+    b.classList.toggle('active', b.dataset.dock === name);
+  });
+  for (const d of ['report', 'flagged', 'followup']) {
+    $('dock-' + d).classList.toggle('hidden', d !== name);
+  }
+}
+document.querySelectorAll('.dock-tabs .subtab').forEach(btn => {
+  btn.onclick = () => switchDock(btn.dataset.dock);
+});
+
+/* ==================== Resume Dropdown & Runs History ==================== */
 async function loadResumeRuns() {
   try {
     const res = await fetch('/api/runs/history');
     const data = await res.json();
+    const runs = data.runs || [];
     const sel = $('resumeRun');
     const pick = sel.value;
     sel.innerHTML = '<option value="">— new run —</option>' +
-      (data.runs || []).filter(r => r.resumable).map(r => {
-        const parts = r.run_dir.split('\\').join('/').split('/');
-        const name = parts[parts.length - 1];
-        return `<option value="${r.run_dir}">${name} — ` +
-               `${r.hosts_done}/${r.hosts_total} hosts, ${r.shares_done} share(s) checkpointed</option>`;
+      runs.filter(r => r.resumable).map(r => {
+        const name = r.run_name || r.run_dir.split('\\').join('/').split('/').pop();
+        return `<option value="${esc(r.run_dir)}">${esc(name)} — ` +
+               `${r.hosts_done}/${r.hosts_total} hosts, ${r.shares_done} share(s)</option>`;
       }).join('');
     if (pick) sel.value = pick;
-  } catch (e) { /* history is best-effort */ }
+    $('historyCount').textContent = String(runs.length);
+    return runs;
+  } catch (e) {
+    return [];
+  }
 }
+
+async function loadAllHistory() {
+  const [diskRuns, sessRuns] = await Promise.all([
+    loadResumeRuns(),
+    fetch('/api/runs').then(r => r.json()).catch(() => [])
+  ]);
+
+  $('historyCount').textContent = String(diskRuns.length + sessRuns.length);
+
+  // Session runs table
+  const sb = $('sessionRunsBody');
+  if (!sessRuns.length) {
+    sb.innerHTML = '<tr><td colspan="6" class="empty-row">No runs launched in this session yet.</td></tr>';
+  } else {
+    sb.innerHTML = sessRuns.map(r => {
+      const started = r.created ? new Date(r.created * 1000).toLocaleTimeString() : '—';
+      return `<tr>
+        <td class="mono">${esc(r.id)}</td>
+        <td><span class="pill">${esc(r.preset || 'run')}</span></td>
+        <td class="mono">${esc(r.target || '—')}</td>
+        <td><span class="status ${esc(r.status)}">${esc(r.status)}</span></td>
+        <td class="mono">${esc(started)}</td>
+        <td><div class="row-actions">
+          <button type="button" class="btn-secondary btn-sm" data-watch-run="${esc(r.id)}">Monitor</button>
+          ${r.report_html ? `<a class="btn btn-ok btn-sm" href="/api/runs/${esc(r.id)}/report_html" target="_blank">Report ↗</a>` : ''}
+        </div></td>
+      </tr>`;
+    }).join('');
+    sb.querySelectorAll('[data-watch-run]').forEach(btn => {
+      btn.onclick = () => attachRun(btn.dataset.watchRun);
+    });
+  }
+
+  // Disk runs table
+  const db = $('diskRunsBody');
+  if (!diskRuns.length) {
+    db.innerHTML = '<tr><td colspan="6" class="empty-row">No checkpointed sweep directories found in runs/.</td></tr>';
+  } else {
+    db.innerHTML = diskRuns.map(r => {
+      const name = r.run_name || r.run_dir.split('\\').join('/').split('/').pop();
+      const total = r.hosts_total || 0;
+      const done = r.hosts_done || 0;
+      const pct = total ? Math.round((100 * done) / total) : 0;
+      const stCls = r.resumable ? 'resumable' : (r.status === 'complete' ? 'complete' : r.status);
+      const stTxt = r.resumable ? 'resumable' : (r.status || 'saved');
+      const updated = (r.updated_at || r.created_at || '').replace('T', ' ').replace('Z', ' UTC');
+      return `<tr>
+        <td class="mono">${esc(name)}</td>
+        <td><span class="mini-bar"><i style="width:${pct}%"></i></span><span class="mono">${done}/${total} hosts</span></td>
+        <td class="mono">${r.shares_done || 0}</td>
+        <td><span class="status ${esc(stCls)}">${esc(stTxt)}</span></td>
+        <td class="mono" style="font-size:12px;color:var(--fg-muted)">${esc(updated || '—')}</td>
+        <td><div class="row-actions">
+          ${r.resumable ? `<button type="button" class="btn-primary btn-sm" data-resume-dir="${esc(r.run_dir)}">Resume</button>` : ''}
+          ${r.report_url ? `<a class="btn btn-ok btn-sm" href="${esc(r.report_url)}" target="_blank">Open Report ↗</a>` : ''}
+        </div></td>
+      </tr>`;
+    }).join('');
+    db.querySelectorAll('[data-resume-dir]').forEach(btn => {
+      btn.onclick = () => {
+        $('resumeRun').value = btn.dataset.resumeDir;
+        $('resumeHint').classList.remove('hidden');
+        switchView('configure');
+        $('username').focus();
+      };
+    });
+  }
+}
+
 $('refreshRuns').onclick = loadResumeRuns;
-$('resumeRun').onchange = () =>
-  $('resumeHint').style.display = $('resumeRun').value ? '' : 'none';
-loadResumeRuns();
+$('refreshHistoryPageBtn').onclick = loadAllHistory;
+$('resumeRun').onchange = () => {
+  $('resumeHint').classList.toggle('hidden', !$('resumeRun').value);
+};
+
+/* ==================== Attach & Launch Runs ==================== */
+function attachRun(id) {
+  runId = id;
+  visibleCount = 150;
+  activeShare = null;
+  $('empty').classList.add('hidden');
+  $('runView').classList.remove('hidden');
+  $('live').innerHTML = '';
+  $('report').textContent = '—';
+  $('reportHtmlBtn').classList.add('hidden');
+  $('topReportBtn').classList.add('hidden');
+  switchView('monitor');
+  if (timer) clearInterval(timer);
+  timer = setInterval(poll, 1500);
+  poll();
+}
+
 $('startBtn').onclick = async () => {
   const params = {
     preset: $('preset').value,
@@ -455,22 +1847,42 @@ $('startBtn').onclick = async () => {
     concurrency: $('concurrency').value || 10,
     skip_exts: $('skipExts').value || '',
   };
-  const r = await fetch('/api/runs', {method:'POST',
-    headers:{'Content-Type':'application/json'}, body: JSON.stringify(params)});
+  const r = await fetch('/api/runs', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(params)
+  });
   const j = await r.json();
-  runId = j.id; $('empty').classList.add('hidden'); $('runView').classList.remove('hidden');
-  $('live').innerHTML = ''; $('report').textContent = '—';
-  if (timer) clearInterval(timer);
-  timer = setInterval(poll, 1500); poll();
+  attachRun(j.id);
 };
 
-$('stopBtn').onclick = () => fetch(`/api/runs/${runId}/stop`, {method:'POST'});
+$('stopBtn').onclick = () => {
+  if (runId) fetch(`/api/runs/${runId}/stop`, {method: 'POST'});
+};
 
 $('followBtn').onclick = async () => {
-  const goal = $('followup').value.trim(); if (!goal) return;
-  await fetch(`/api/runs/${runId}/goal`, {method:'POST',
-    headers:{'Content-Type':'application/json'}, body: JSON.stringify({goal})});
+  const goal = $('followup').value.trim();
+  if (!goal || !runId) return;
+  await fetch(`/api/runs/${runId}/goal`, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({goal})
+  });
   $('followup').value = '';
+  poll();
+};
+
+/* ==================== Log Console Filtering & Rendering ==================== */
+$('showMoreBtn').onclick = () => { visibleCount += 500; renderLive(); };
+
+$('autoScrollBtn').onclick = () => {
+  autoScroll = !autoScroll;
+  $('autoScrollBtn').textContent = 'Auto-scroll: ' + (autoScroll ? 'ON' : 'OFF');
+};
+
+$('logSearch').oninput = e => {
+  logQuery = e.target.value.trim().toLowerCase();
+  renderLive();
 };
 
 document.querySelectorAll('.logtab').forEach(btn => {
@@ -483,12 +1895,17 @@ document.querySelectorAll('.logtab').forEach(btn => {
 });
 
 function filteredLines() {
-  if (!allEvents.length || activeTab === 'all')
-    return activeShare ? allLines.filter(l => l.includes(`(${activeShare})`)) : allLines;
-  let chs = activeTab === 'walk' ? ['walk', 'system'] : ['ai', 'reduce'];
-  let evs = allEvents.filter(e => chs.includes(e.ch));
-  if (activeShare) evs = evs.filter(e => !e.sh || e.sh === activeShare);
-  return evs.map(e => e.text);
+  let out;
+  if (!allEvents.length || activeTab === 'all') {
+    out = activeShare ? allLines.filter(l => l.includes(`(${activeShare})`)) : allLines;
+  } else {
+    const chs = activeTab === 'walk' ? ['walk', 'system'] : ['ai', 'reduce'];
+    let evs = allEvents.filter(e => chs.includes(e.ch));
+    if (activeShare) evs = evs.filter(e => !e.sh || e.sh === activeShare);
+    out = evs.map(e => e.text);
+  }
+  if (logQuery) out = out.filter(l => l.toLowerCase().includes(logQuery));
+  return out;
 }
 
 function renderChips() {
@@ -496,20 +1913,24 @@ function renderChips() {
   const wrap = $('shareChips');
   if (!shares.length) { wrap.innerHTML = ''; return; }
   wrap.innerHTML = shares.map(s =>
-    `<span class="chip${s === activeShare ? ' on' : ''}" data-share="${s}">${s}</span>`).join('');
+    `<span class="chip${s === activeShare ? ' on' : ''}" data-share="${esc(s)}">${esc(s)}</span>`
+  ).join('');
   wrap.querySelectorAll('.chip').forEach(c => {
-    c.onclick = () => { activeShare = activeShare === c.dataset.share ? null : c.dataset.share;
-                       renderChips(); renderLive(); };
+    c.onclick = () => {
+      activeShare = activeShare === c.dataset.share ? null : c.dataset.share;
+      renderChips();
+      renderLive();
+    };
   });
 }
 
 function renderLive() {
   const live = $('live');
-  const atBottom = live.scrollHeight - live.scrollTop - live.clientHeight < 60;
+  const atBottom = autoScroll || (live.scrollHeight - live.scrollTop - live.clientHeight < 60);
   const source = filteredLines();
   const shown = source.slice(-visibleCount);
+  $('lineCount').textContent = `${shown.length}/${source.length} lines`;
   live.innerHTML = shown.map(l => {
-    // extract [mm:ss] timestamp prefix and render as a dim <time> tag
     const m = l.match(/^\[(\d{2}:\d{2})\]\s?(.*)/);
     const stamp = m ? `<time>${m[1]}</time>` : '';
     const text = m ? m[2] : l;
@@ -523,62 +1944,138 @@ function renderLive() {
               : text.includes('!') || text.includes('ERROR') ? 'err'
               : text.startsWith('  →') || text.startsWith('  ←') ? 'call'
               : text.startsWith('  ⋮') || text.includes('  ⋮') ? 'walk' : '';
-    return `<div class="${cls}">${stamp}${text.replace(/&/g,'&amp;').replace(/</g,'&lt;')}</div>`;
+    return `<div class="${cls}">${stamp}${esc(text)}</div>`;
   }).join('');
-  const older = allLines.length - shown.length;
+  const older = source.length - shown.length;
   const btn = $('showMoreBtn');
   if (older > 0) {
     btn.classList.remove('hidden');
-    btn.textContent = `▲ show more (${older} older)`;
-  } else btn.classList.add('hidden');
+    btn.textContent = `▲ Show more (${older} older)`;
+  } else {
+    btn.classList.add('hidden');
+  }
   if (atBottom) live.scrollTop = live.scrollHeight;
+}
+
+/* ==================== Polling ==================== */
+function fmtElapsed(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
 }
 
 async function poll() {
   if (!runId) return;
-  const s = await (await fetch(`/api/runs/${runId}`)).json();
-  const badgeWrap = $('runBadgeWrap');
-  badgeWrap.innerHTML = `<span class="status ${s.status}">${s.status}</span>`
-    + (s.created ? `<span class="starttime">since ${new Date(s.created * 1000).toLocaleTimeString()}</span>` : '');
-  if (s.context) {
-    const t = s.context.domain_source || 'auto';
-    const tLabel = t === 'adws' ? 'ADWS · net.tcp 9389' :
-                   t === 'ldap' ? 'LDAP · port 389' : 'AUTO → LDAP';
-    $('ctxLine').innerHTML =
-      `<b style="color:var(--fg)">${s.context.principal}</b>` +
-      ` · ${s.context.auth_type} · gate=${s.context.read_gate}` +
-      ` · ${s.context.model} @ ${s.context.endpoint}` +
-      (s.context.thinking === 'off' ? ' (thinking off)' : '') +
-      ` <span class="transport-badge ${t}">${tLabel}</span>`;
+  let s;
+  try {
+    const res = await fetch(`/api/runs/${runId}`);
+    if (!res.ok) return;
+    s = await res.json();
+  } catch (e) {
+    return;
   }
+
+  const active = s.status === 'running' || s.status === 'starting';
+  $('navPulse').classList.toggle('hidden', !active);
+
+  const badgeHtml = `<span class="status ${esc(s.status)}">${esc(s.status)}</span>`;
+  const sinceHtml = s.created ? `<span class="starttime">since ${new Date(s.created * 1000).toLocaleTimeString()}</span>` : '';
+  $('runBadgeWrap').innerHTML = badgeHtml + sinceHtml;
+  $('monitorStatusPill').innerHTML = badgeHtml;
+  $('monitorTitle').textContent = `${s.preset ? s.preset.toUpperCase() : 'RUN'} · ${s.target || s.id}`;
+  if (s.created) {
+    const elapsed = s.budget ? s.budget.elapsed_s : (Date.now() / 1000 - s.created);
+    $('monitorElapsed').textContent = `elapsed ${fmtElapsed(elapsed)}`;
+  }
+
+  // Interactive controls (only active for custom / regex-sweep AgentLoop runs)
+  const interactive = Boolean(s.interactive);
+  $('stopBtn').classList.toggle('hidden', !interactive || !active);
+  $('followupDockTab').classList.toggle('hidden', !interactive);
+  $('followupWrap').classList.toggle('hidden', !interactive);
+  $('sweepNoFollowup').classList.toggle('hidden', interactive);
+
+  // Context telemetry strip
+  if (s.context) {
+    const c = s.context;
+    const t = c.domain_source || 'auto';
+    const tLabel = t === 'adws' ? 'ADWS · 9389' : t === 'ldap' ? 'LDAP · 389' : 'AUTO';
+    const maskLabel = (c.mask_pii || c.mask_secrets || c.mask_semantic)
+      ? `<span class="pill ok">PasteGuard ON</span>` : '';
+    const modeLabel = c.analysis_mode
+      ? `<span class="pill">${esc(c.analysis_mode)}${c.analysis_triage ? ' + triage' : ''}</span>` : '';
+    $('ctxLine').innerHTML =
+      `<b>${esc(c.principal)}</b>` +
+      `<span class="pill">${esc(c.auth_type)}</span>` +
+      `<span class="transport-badge ${esc(t)}">${tLabel}</span>` +
+      `<span><b>${esc(c.model)}</b> @ ${esc(c.endpoint)}${c.thinking === 'off' ? ' (thinking off)' : ''}</span>` +
+      modeLabel + maskLabel +
+      (c.read_gate && c.read_gate !== 'none' ? `<span class="pill warn">gate=${esc(c.read_gate)}</span>` : '');
+  }
+
+  // Budget & counters
+  if (s.budget) {
+    const maxCalls = Number(s.budget.max_tool_calls || 0);
+    const maxBytes = Number(s.budget.max_total_read_bytes || 0);
+    const pct = maxCalls > 0 ? Math.min(100, (100 * s.budget.tool_calls) / maxCalls) : 0;
+    $('budgetBarWrap').classList.toggle('hidden', maxCalls <= 0);
+    $('budgetBar').style.width = pct + '%';
+    const callsStr = maxCalls > 0 ? `${s.budget.tool_calls}/${maxCalls}` : `${s.budget.tool_calls} (unlimited)`;
+    const readStr = maxBytes > 0
+      ? `${(s.budget.bytes_read / 1024).toFixed(0)} KiB / ${(maxBytes / 1048576).toFixed(0)} MiB`
+      : `${(s.budget.bytes_read / 1024).toFixed(0)} KiB`;
+    const ctx = s.context_limit
+      ? `<span>context <b>${(s.context_tokens / 1000).toFixed(1)}K/${(s.context_limit / 1000).toFixed(0)}K</b></span>` : '';
+    $('kv').innerHTML =
+      `<span>calls <b>${callsStr}</b></span>` +
+      `<span>read <b>${readStr}</b></span>` + ctx +
+      `<span>elapsed <b>${s.budget.elapsed_s}s</b></span>` +
+      `<span>redactions <b>${s.redactions}</b></span>` +
+      (s.audit_path ? `<span>audit <b>${esc(s.audit_path)}</b></span>` : '');
+  } else {
+    $('budgetBarWrap').classList.add('hidden');
+    const parts = [];
+    if (s.budget_off) parts.push(`<span class="pill on">Budgets: OFF (deterministic sweep)</span>`);
+    if (s.audit_path) parts.push(`<span>audit <b>${esc(s.audit_path)}</b></span>`);
+    $('kv').innerHTML = parts.join('');
+  }
+
+  // Live logs
   allLines = s.lines || [];
   allEvents = s.events || [];
   $('logTabs').classList.toggle('hidden', !allEvents.length);
   renderChips();
   renderLive();
-  if (s.budget) {
-    const pct = Math.min(100, 100 * s.budget.tool_calls / s.budget.max_tool_calls);
-    $('budgetBar').style.width = pct + '%';
-    const ctx = s.context_limit
-      ? `<span>context <b>${(s.context_tokens/1000).toFixed(1)}K/${(s.context_limit/1000).toFixed(0)}K</b></span>` : '';
-    const t2 = (s.context && s.context.domain_source) || 'auto';
-    $('kv').innerHTML =
-      `<span class="transport-badge ${t2}" style="font-size:11px">${t2.toUpperCase()}</span>` +
-      `<span>calls <b>${s.budget.tool_calls}/${s.budget.max_tool_calls}</b></span>` +
-      `<span>read <b>${(s.budget.bytes_read/1024).toFixed(0)}/${(s.budget.max_total_read_bytes/1048576).toFixed(0)} MiB</b></span>` + ctx +
-      `<span>elapsed <b>${s.budget.elapsed_s}s</b></span>` +
-      `<span>redactions <b>${s.redactions}</b></span>` +
-      `<span>audit <b>${s.audit_path}</b></span>`;
-  }
+
+  // Report & Flagged files
   if (s.report) $('report').textContent = s.report;
+  if (s.error) $('report').textContent = 'ERROR: ' + s.error;
   if (s.report_html) {
+    const href = `/api/runs/${runId}/report_html`;
     $('reportHtmlBtn').classList.remove('hidden');
-    $('reportHtmlBtn').href = `/api/runs/${runId}/report_html`;
+    $('reportHtmlBtn').href = href;
+    $('topReportBtn').classList.remove('hidden');
+    $('topReportBtn').href = href;
   }
-  $('flagged').textContent = (s.flagged || []).length
-    ? (s.flagged || []).map(f => `${f.path}\n${f.reason}`).join('\n\n') : '—';
-  if (s.error) { $('report').textContent = 'ERROR: ' + s.error; }
+  const flagged = s.flagged || [];
+  $('flaggedCount').textContent = String(flagged.length);
+  $('flagged').textContent = flagged.length
+    ? flagged.map(f => `${f.path}\n${f.reason}`).join('\n\n') : '—';
+
+  if (!active && timer) {
+    clearInterval(timer);
+    timer = null;
+    loadResumeRuns();
+  }
 }
+
+/* ==================== Initial Boot ==================== */
+syncPresetUI();
+syncAuthUI();
+syncProtoUI();
+updateConfigSummary();
+loadResumeRuns();
 </script>
 </body>
 </html>

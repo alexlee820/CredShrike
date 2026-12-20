@@ -31,6 +31,7 @@ from .credentials import Credential
 from .agent.cli_agent import REGEX_SWEEP_PRESET as SNAFFLER_PRESET, FULL_PRESET
 
 WEB_DIR = Path(__file__).parent / "web"
+DEFAULT_AUDIT_DIR = "runs"
 
 app = Flask(__name__)
 
@@ -67,6 +68,8 @@ class RunState:
         self.id = run_id
         self.params = params
         self.status = "starting"     # starting|running|done|error|stopped
+        self.preset: str = ""
+        self.target: str = ""
         self.lines: list[str] = []
         self.events: list[dict] = []
         self.report: str = ""
@@ -74,6 +77,7 @@ class RunState:
         self.error: str = ""
         self.created = time.time()
         self.audit_path = ""
+        self.context_override: dict | None = None
         self.session: AgentSession | None = None
         self.loop: AgentLoop | None = None
         self.lock = threading.Lock()
@@ -102,26 +106,48 @@ class RunState:
 
     def public(self) -> dict:
         session = self.session
+        if session is not None:
+            red = session.credential.redacted()
+            context = {
+                "principal": red["principal"],
+                "auth_type": red["auth_type"],
+                "scope": session.allowed_hosts,
+                "read_gate": session.policy.read_gate,
+                "domain_source": session.domain_source,
+                "dc": session.dc,
+                "model": session.policy.model,
+                "endpoint": session.policy.api_base_url or "api.anthropic.com",
+                "api_protocol": session.policy.api_protocol,
+                "thinking": session.policy.thinking_mode,
+                "debug": session.policy.debug,
+                "preset": self.preset,
+                "analysis_mode": session.policy.analysis_mode,
+                "analysis_triage": session.policy.analysis_triage,
+                "mask_pii": session.policy.mask_pii,
+                "mask_secrets": session.policy.mask_secrets,
+                "mask_semantic": session.policy.mask_semantic,
+                "budget_off": (
+                    session.policy.max_tool_calls == 0
+                    and session.policy.max_total_read_bytes == 0
+                    and session.policy.wall_clock_seconds == 0
+                ),
+            }
+        else:
+            context = self.context_override
         return {
             "id": self.id, "status": self.status, "created": self.created,
+            "preset": self.preset, "target": self.target,
+            "interactive": self.loop is not None,
             "lines": self.lines[-300:],
             "events": self.events[-400:],
             "report": self.report, "error": self.error,
             "report_html": self.report_html_path or None,
             "audit_path": self.audit_path,
             "budget": session.budget.snapshot() if session else None,
+            "budget_off": bool(context and context.get("budget_off")),
             "flagged": session.flagged_files if session else [],
             "redactions": session.redactions_applied if session else 0,
-            "context": ({"principal": session.credential.redacted()["principal"],
-                         "auth_type": session.credential.redacted()["auth_type"],
-                         "scope": session.allowed_hosts,
-                         "read_gate": session.policy.read_gate,
-                         "domain_source": session.domain_source,
-                         "dc": session.dc,
-                         "model": session.policy.model,
-                         "endpoint": session.policy.api_base_url or "api.anthropic.com",
-                         "thinking": session.policy.thinking_mode,
-                         "debug": session.policy.debug} if session else None),
+            "context": context,
             "context_tokens": (self.loop.context_tokens if self.loop else 0),
             "context_limit": (session.policy.context_token_limit or 0 if session else 0),
         }
@@ -170,6 +196,44 @@ def _execute_run(state: RunState) -> None:
         # before the resume branch: a resumed manifest already carries its
         # elapsed_s, so a default 1800s clock would skip every host at once.
         _apply_sweep_budget_defaults(policy, effective_preset, params)
+
+        # Populate redacted run context immediately so domain/host/resume
+        # sweeps also show full telemetry in the live monitor.
+        state.preset = effective_preset or ("custom" if params.get("goal") else "domain")
+        host_preview = [h.strip() for h in (params.get("host") or "").split(",") if h.strip()]
+        if params.get("resume_dir"):
+            state.target = os.path.basename(os.path.normpath(params["resume_dir"]))
+        elif host_preview:
+            state.target = ", ".join(host_preview)
+        else:
+            state.target = params.get("dc") or "domain"
+        red = credential.redacted()
+        state.context_override = {
+            "principal": red["principal"],
+            "auth_type": red["auth_type"],
+            "scope": host_preview,
+            "read_gate": policy.read_gate,
+            "domain_source": params.get("domain_source") or "auto",
+            "dc": params.get("dc") or "",
+            "model": policy.model,
+            "endpoint": policy.api_base_url or (
+                "openai" if policy.api_protocol == "openai" else "api.anthropic.com"
+            ),
+            "api_protocol": policy.api_protocol,
+            "thinking": policy.thinking_mode,
+            "debug": policy.debug,
+            "preset": state.preset,
+            "analysis_mode": policy.analysis_mode,
+            "analysis_triage": policy.analysis_triage,
+            "mask_pii": policy.mask_pii,
+            "mask_secrets": policy.mask_secrets,
+            "mask_semantic": policy.mask_semantic,
+            "budget_off": (
+                policy.max_tool_calls == 0
+                and policy.max_total_read_bytes == 0
+                and policy.wall_clock_seconds == 0
+            ),
+        }
 
         # resume an interrupted sweep: run params come from the manifest,
         # credentials from this form; fingerprint mismatches surface as
@@ -501,18 +565,88 @@ def create_run():
     return jsonify({"id": run_id})
 
 
+def _safe_run_name(name: str) -> bool:
+    return (
+        bool(name)
+        and "/" not in name
+        and "\\" not in name
+        and ".." not in name
+        and name.startswith("domain_")
+    )
+
+
+def _safe_html_filename(filename: str) -> bool:
+    return (
+        bool(filename)
+        and "/" not in filename
+        and "\\" not in filename
+        and ".." not in filename
+        and filename.lower().endswith(".html")
+    )
+
+
 @app.route("/api/runs/history")
 def runs_history():
-    """Resumable runs on disk (pure scan — survives webapp restarts)."""
+    """Resumable & completed runs on disk (pure scan — survives webapp restarts)."""
     from .runstate import scan_run_dirs
-    audit_dir = request.args.get("audit_dir") or "runs"
-    return jsonify({"runs": scan_run_dirs(audit_dir)})
+    audit_dir = request.args.get("audit_dir") or DEFAULT_AUDIT_DIR
+    runs = scan_run_dirs(audit_dir)
+    for entry in runs:
+        rdir = entry["run_dir"]
+        run_name = os.path.basename(os.path.normpath(rdir))
+        entry["run_name"] = run_name
+        host_reports = []
+        try:
+            for fname in sorted(os.listdir(rdir)):
+                if fname.endswith(".report.html"):
+                    host_reports.append(fname)
+        except OSError:
+            pass
+        report_file = ""
+        if os.path.isfile(os.path.join(rdir, "index.html")):
+            report_file = "index.html"
+        elif host_reports:
+            report_file = host_reports[0]
+        entry["has_report"] = bool(report_file)
+        entry["host_reports_count"] = len(host_reports)
+        entry["report_url"] = (
+            f"/api/history/{run_name}/{report_file}"
+            if report_file and _safe_run_name(run_name) else ""
+        )
+    return jsonify({"runs": runs})
+
+
+@app.route("/api/history/<run_name>/<path:filename>")
+def history_artifact(run_name, filename):
+    """Serve saved HTML reports from disk under DEFAULT_AUDIT_DIR/<run_name>/.
+    Basenames only, HTML only, strict containment check."""
+    if not _safe_run_name(run_name) or not _safe_html_filename(filename):
+        return jsonify({"error": "bad path"}), 400
+    base = Path(DEFAULT_AUDIT_DIR).resolve()
+    target = (base / run_name / filename).resolve()
+    try:
+        target.relative_to(base)
+    except ValueError:
+        return jsonify({"error": "bad path"}), 400
+    if not target.is_file():
+        return jsonify({"error": "not found"}), 404
+    return Response(target.read_text(encoding="utf-8"), mimetype="text/html")
 
 
 @app.route("/api/runs", methods=["GET"])
 def list_runs():
-    return jsonify([{"id": r.id, "status": r.status, "created": r.created}
-                    for r in reversed(list(RUNS.values()))])
+    return jsonify([
+        {
+            "id": r.id,
+            "status": r.status,
+            "created": r.created,
+            "preset": r.preset,
+            "target": r.target,
+            "report_html": bool(r.report_html_path),
+            "interactive": r.loop is not None,
+        }
+        for r in reversed(list(RUNS.values()))
+    ])
 
 
 @app.route("/api/runs/<run_id>", methods=["GET"])

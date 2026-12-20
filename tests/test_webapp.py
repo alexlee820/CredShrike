@@ -651,3 +651,70 @@ def test_web_budget_default_off_but_explicit_value_wins(client, monkeypatch):
     _wait_status(client, run_id, {"done", "error"}, timeout=15)
     assert captured["cap"] == 52428800
     assert captured["clock"] == 7200 and captured["calls"] == 500
+
+
+def test_domain_sweep_populates_redacted_context_and_flags(client, monkeypatch):
+    """Domain sweeps populate redacted context telemetry in state.public()
+    without leaking credentials, and mark interactive=False."""
+    import credshrike.agent.orchestrator as orch
+    from test_agent import FakeSMB
+    from credshrike.domain.base import ComputerRecord
+    import credshrike.agent.session as session_mod
+    monkeypatch.setattr(session_mod.AgentSession, "smb", lambda self, host: FakeSMB())
+    monkeypatch.setattr(orch, "_resolve_computers",
+                        lambda *a, **k: [ComputerRecord(cn="WS01", dns_name="ws01.corp.local")])
+    monkeypatch.setattr(orch, "_port_open", lambda host, port=445, timeout=3: True)
+
+    class Ok:
+        def create(self, **kw):
+            return SimpleNamespace(stop_reason="end_turn",
+                                   content=[SimpleNamespace(type="text", text="ok")])
+    monkeypatch.setattr(webapp, "_client_factory", lambda: SimpleNamespace(messages=Ok()))
+
+    run_id = client.post("/api/runs", json=_params(
+        preset="domain", goal="", dc="dc01.corp.local",
+        password="SuperSecretPassword!", api_key="sk-secret-key"
+    )).get_json()["id"]
+    s = _wait_status(client, run_id, {"done", "error"}, timeout=15)
+    assert s["status"] == "done", s.get("error")
+    assert s["interactive"] is False
+    assert s["preset"] == "domain"
+    assert s["budget_off"] is True
+    assert s["context"] is not None
+    assert s["context"]["dc"] == "dc01.corp.local"
+    assert "SuperSecretPassword!" not in json.dumps(s["context"])
+    assert "sk-secret-key" not in json.dumps(s["context"])
+
+
+def test_history_report_serving_and_traversal_block(tmp_path, client, monkeypatch):
+    """Saved disk runs expose report_url when HTML exists, and /api/history
+    serves only HTML reports inside DEFAULT_AUDIT_DIR (no traversal)."""
+    from credshrike.config import Policy
+    from credshrike.runstate import RunManifest, fingerprint_components
+
+    monkeypatch.setattr(webapp, "DEFAULT_AUDIT_DIR", str(tmp_path))
+    run = tmp_path / "domain_20261216T010203Z"
+    run.mkdir(parents=True)
+    mf = RunManifest.create(str(run), hosts=["ws01.corp.local"],
+                            components=fingerprint_components("dc01", "ldap", "",
+                                                              None, Policy()),
+                            computers=[])
+    mf.mark_host("ws01.corp.local", status="done")
+    mf.mark_complete()
+    (run / "index.html").write_text("<html><body>CredShrike Index</body></html>", encoding="utf-8")
+    (run / "secret.jsonl").write_text('{"raw":true}', encoding="utf-8")
+
+    res = client.get(f"/api/runs/history?audit_dir={tmp_path}").get_json()
+    entry = res["runs"][0]
+    assert entry["has_report"] is True
+    assert entry["report_url"] == "/api/history/domain_20261216T010203Z/index.html"
+
+    page = client.get(entry["report_url"])
+    assert page.status_code == 200
+    assert "CredShrike Index" in page.get_data(as_text=True)
+
+    # Non-HTML files and path traversal must be refused
+    assert client.get("/api/history/domain_20261216T010203Z/secret.jsonl").status_code == 400
+    assert client.get("/api/history/domain_20261216T010203Z/..%5Cindex.html").status_code in (400, 404)
+    assert client.get("/api/history/other_dir/index.html").status_code == 400
+
