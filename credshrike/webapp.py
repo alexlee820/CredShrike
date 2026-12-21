@@ -126,6 +126,10 @@ class RunState:
                 "mask_pii": session.policy.mask_pii,
                 "mask_secrets": session.policy.mask_secrets,
                 "mask_semantic": session.policy.mask_semantic,
+                "skip_dc": bool(getattr(session.policy, "skip_dc", False)),
+                "exclude_hosts": list(getattr(session.policy, "exclude_hosts", None) or []),
+                "scan_documents": bool(getattr(session.policy, "scan_documents", True)),
+                "use_playbook": bool(getattr(session.policy, "use_playbook", True)),
                 "budget_off": (
                     session.policy.max_tool_calls == 0
                     and session.policy.max_total_read_bytes == 0
@@ -228,6 +232,10 @@ def _execute_run(state: RunState) -> None:
             "mask_pii": policy.mask_pii,
             "mask_secrets": policy.mask_secrets,
             "mask_semantic": policy.mask_semantic,
+            "skip_dc": bool(getattr(policy, "skip_dc", False)),
+            "exclude_hosts": list(getattr(policy, "exclude_hosts", None) or []),
+            "scan_documents": bool(getattr(policy, "scan_documents", True)),
+            "use_playbook": bool(getattr(policy, "use_playbook", True)),
             "budget_off": (
                 policy.max_tool_calls == 0
                 and policy.max_total_read_bytes == 0
@@ -514,6 +522,27 @@ def _apply_policy_overrides(policy: Policy, params: dict) -> None:
         policy.mask_semantic = True
     if params.get("no_mask_restore"):
         policy.mask_restore = False
+    if "exclude_hosts" in params:
+        raw_ex = params.get("exclude_hosts")
+        if isinstance(raw_ex, list):
+            policy.exclude_hosts = [str(h).strip() for h in raw_ex if str(h).strip()]
+        elif isinstance(raw_ex, str):
+            policy.exclude_hosts = [h.strip() for h in raw_ex.split(",") if h.strip()]
+    if "skip_dc" in params:
+        policy.skip_dc = bool(params["skip_dc"])
+    if "scan_documents" in params:
+        policy.scan_documents = bool(params["scan_documents"])
+    if params.get("doc_max_mb"):
+        try:
+            mb = float(params["doc_max_mb"])
+            if mb > 0:
+                policy.doc_max_file_bytes = int(mb * 1024 * 1024)
+        except (TypeError, ValueError):
+            pass
+    if "use_playbook" in params:
+        policy.use_playbook = bool(params["use_playbook"])
+    if params.get("playbook_path"):
+        policy.playbook_path = str(params["playbook_path"]).strip()
     if params.get("skip_exts"):
         raw = str(params["skip_exts"]).strip().lower()
         if raw == "none":
@@ -631,6 +660,118 @@ def history_artifact(run_name, filename):
     if not target.is_file():
         return jsonify({"error": "not found"}), 404
     return Response(target.read_text(encoding="utf-8"), mimetype="text/html")
+
+
+# --------------------------------------------------------------------------- #
+# experience / distilled playbook API
+# --------------------------------------------------------------------------- #
+@app.route("/api/experience", methods=["GET"])
+def get_experience():
+    """Return consolidated experience stats, recent feedback, and active playbook."""
+    from .experience import ExperienceStore, Playbook
+    store = ExperienceStore()
+    pb = Playbook.load()
+    return jsonify({
+        "stats": store.stats(),
+        "feedback": store.list_feedback(limit=50),
+        "playbook": pb.to_dict(),
+        "rendered_prompt": pb.render_system_block(),
+    })
+
+
+@app.route("/api/experience/feedback", methods=["POST"])
+def add_experience_feedback():
+    """Record sanitized operator TP / FP / missed feedback."""
+    from .experience import ExperienceStore
+    body = request.get_json(force=True, silent=True) or {}
+    verdict = str(body.get("verdict") or "").strip().lower()
+    path = str(body.get("path") or "").strip()
+    if verdict not in ("tp", "fp", "missed") or not path:
+        return jsonify({"error": "verdict (tp|fp|missed) and path are required"}), 400
+    row_id = ExperienceStore().record_feedback(
+        verdict=verdict,
+        path=path,
+        run_dir=str(body.get("run_dir") or ""),
+        host=str(body.get("host") or ""),
+        share=str(body.get("share") or ""),
+        category=str(body.get("category") or "credential"),
+        reason_tag=str(body.get("reason_tag") or ""),
+        note=str(body.get("note") or ""),
+    )
+    return jsonify({"ok": True, "id": row_id})
+
+
+@app.route("/api/experience/distill", methods=["POST"])
+def run_experience_distill():
+    """Ingest runs/ checkpoints into experience.db and distill playbook.yaml."""
+    from .experience import ExperienceStore, Playbook, distill_playbook
+    body = request.get_json(force=True, silent=True) or {}
+    audit_dir = str(body.get("audit_dir") or DEFAULT_AUDIT_DIR)
+    store = ExperienceStore()
+    ingested = store.ingest_runs(audit_dir)
+    pb = distill_playbook(store, Playbook.load())
+    saved_path = pb.save()
+    return jsonify({
+        "ok": True,
+        "ingested": ingested,
+        "playbook_path": str(saved_path),
+        "playbook": pb.to_dict(),
+        "rendered_prompt": pb.render_system_block(),
+        "stats": store.stats(),
+    })
+
+
+@app.route("/api/experience/playbook", methods=["POST"])
+def update_experience_playbook():
+    """Toggle/approve individual playbook rules or discards and save playbook.yaml."""
+    from .experience import Playbook, sanitize_experience_text
+    body = request.get_json(force=True, silent=True) or {}
+    pb = Playbook.load()
+    action = body.get("action")
+    if action == "toggle_rule":
+        section = body.get("section")
+        rid = body.get("id")
+        enabled = bool(body.get("enabled", True))
+        target_list = (pb.avoid_false_positives if section == "avoid_false_positives"
+                       else pb.watch_patterns if section == "watch_patterns" else None)
+        if target_list is None:
+            return jsonify({"error": "invalid section"}), 400
+        for r in target_list:
+            if r.get("id") == rid:
+                r["enabled"] = enabled
+    elif action == "toggle_discard":
+        name = str(body.get("name") or "").strip().lower()
+        approved = bool(body.get("approved", False))
+        for item in pb.extra_discard_names:
+            if str(item.get("name") or "").lower() == name:
+                item["approved"] = approved
+    elif action == "add_rule":
+        section = body.get("section")
+        rule_text = sanitize_experience_text(str(body.get("rule") or ""))
+        if not rule_text:
+            return jsonify({"error": "rule text required"}), 400
+        if section == "avoid_false_positives":
+            rid = f"fp-{len(pb.avoid_false_positives) + 1:02d}"
+            pb.avoid_false_positives.append({
+                "id": rid, "rule": rule_text, "confidence": "high",
+                "evidence_count": 1, "enabled": True,
+            })
+        elif section == "watch_patterns":
+            rid = f"tp-{len(pb.watch_patterns) + 1:02d}"
+            pb.watch_patterns.append({
+                "id": rid, "rule": rule_text, "confidence": "high",
+                "evidence_count": 1, "enabled": True,
+            })
+        else:
+            return jsonify({"error": "invalid section"}), 400
+    else:
+        return jsonify({"error": "unknown action"}), 400
+    pb.save()
+    return jsonify({
+        "ok": True,
+        "playbook": pb.to_dict(),
+        "rendered_prompt": pb.render_system_block(),
+    })
 
 
 @app.route("/api/runs", methods=["GET"])

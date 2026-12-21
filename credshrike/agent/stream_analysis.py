@@ -184,7 +184,7 @@ def api_semaphore(max_concurrent: int) -> threading.Semaphore:
 
 
 def llm_request(client, policy: Policy, messages: list[dict], echo,
-                sem: threading.Semaphore) -> str:
+                sem: threading.Semaphore, system_text: str = _STREAM_SYSTEM) -> str:
     """One non-tool request with streaming echo, prompt-cache breakpoints and
     rate-limit retry. Returns the assistant text."""
     from .prompt_cache import cacheable_messages, cacheable_system, is_cache_unsupported
@@ -193,7 +193,7 @@ def llm_request(client, policy: Policy, messages: list[dict], echo,
         kwargs = dict(
             model=policy.model,
             max_tokens=min(policy.max_tokens, 8192),
-            system=cacheable_system(_STREAM_SYSTEM, cache_ok),
+            system=cacheable_system(system_text, cache_ok),
             messages=cacheable_messages(messages, cache_ok))
         try:
             with sem:
@@ -329,6 +329,13 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
     triage_none: list[str] = []         # no rule matched -> skipped, not read
     known_fps: list[dict] = []          # discarded by the known-FP name rules
 
+    # Distilled experience playbook (loaded once per share → prompt-cache safe)
+    from ..experience import load_active_playbook
+    playbook = load_active_playbook(policy, domain=credential.domain or "")
+    stream_system = _STREAM_SYSTEM + (playbook.render_system_block() if playbook else "")
+    pb_discards = playbook.approved_discard_names() if playbook else None
+    pb_relays = playbook.extra_relay_exts if playbook else None
+
     def _on_file(f):
         prior = ledger.verdicts.get(_norm(f["path"]))
         if prior and prior.get("verdict") not in (None, "UNRESOLVED"):
@@ -337,7 +344,12 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
             q.put(f)
             return
         from ..patterns import triage as snaffler_triage
-        verdict = snaffler_triage(f["path"])
+        verdict = snaffler_triage(
+            f["path"],
+            scan_documents=bool(getattr(policy, "scan_documents", True)),
+            extra_discard_names=pb_discards,
+            extra_relay_exts=pb_relays,
+        )
         kind = verdict["kind"]
         if kind == "relay" or (kind == "artifact" and verdict.get("read")):
             q.put(f)                     # relay content -> LLM
@@ -404,7 +416,8 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
                     "\n(This continues an interrupted analysis of the same "
                     "share; checklist items above were already covered.)")
     _new_session(opening)
-    llm_request(client, policy, messages, lambda l: say("ai", l), sem)
+    llm_request(client, policy, messages, lambda l: say("ai", l), sem,
+                system_text=stream_system)
 
     try:
         while True:
@@ -424,20 +437,36 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
                 if left is not None and left <= 0:
                     ledger.budget_skipped.append(path)
                     continue
-                try:
-                    read = read_conn.read_file(share_name, path, max_bytes=per_file)
-                    import base64 as _b64
-                    data = _b64.b64decode(read.get("content_b64", ""))
-                except Exception as exc:  # noqa: BLE001
-                    ledger.unreadable[path] = str(exc)[:80]
-                    say("ai", f"  ! read failed: {path} — {str(exc)[:60]}")
-                    continue
                 ext = "." + path.rsplit(".", 1)[-1].lower() if "." in path else ""
-                content = data.decode("utf-8", errors="replace")
-                if ext in _OFFICE_EXTRACTABLE and data:
-                    text = _extract_office_text(data, ext)
-                    if text:
-                        content = text
+                from ..doc_extract import (decode_text_bytes as _decode_text,
+                                           extract_document as _extract_doc,
+                                           is_binary_document as _is_bin_doc,
+                                           is_extractable_document as _is_ext_doc)
+                doc_cap = int(getattr(policy, "doc_max_file_bytes", 5 * 1024 * 1024))
+                fsize = int(f.get("size") or 0)
+                if _is_bin_doc(ext) and doc_cap > 0 and fsize > doc_cap:
+                    content = (f"[OVERSIZE DOCUMENT {ext} ({fsize // 1024} KiB > "
+                               f"{doc_cap // 1024} KiB cap) — inspect manually]")
+                    data = b""
+                    read = {"cache_hit": True}
+                    head_trunc = True
+                else:
+                    read_limit = max(per_file, doc_cap) if _is_bin_doc(ext) else per_file
+                    try:
+                        read = read_conn.read_file(share_name, path, max_bytes=read_limit)
+                        import base64 as _b64
+                        data = _b64.b64decode(read.get("content_b64", ""))
+                    except Exception as exc:  # noqa: BLE001
+                        ledger.unreadable[path] = str(exc)[:80]
+                        say("ai", f"  ! read failed: {path} — {str(exc)[:60]}")
+                        continue
+                    if _is_ext_doc(ext) and data:
+                        res = _extract_doc(data, ext, max_chars=max(per_file, 16384))
+                        content = res.text if res.text else f"(empty {ext})"
+                        head_trunc = bool(res.truncated)
+                    else:
+                        content = _decode_text(data)
+                        head_trunc = len(data) >= per_file
                 if not read.get("cache_hit"):   # local-db bytes are free
                     with budget_lock:
                         session.budget.bytes_read += len(data)
@@ -449,7 +478,7 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
                 ledger.record_tokens(masked, masker, path)
                 entries.append({"path": path, "masked": masked,
                                 "size": f.get("size", len(data)),
-                                "head_truncated": len(data) >= per_file})
+                                "head_truncated": head_trunc})
             if not entries:
                 continue
             total_seen += len(entries)
@@ -459,15 +488,19 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
                           f"resetting session (ledger carried over)")
                 _new_session(opening + "\n" + _DIGEST_PROMPT + ledger.digest())
                 llm_request(client, policy, messages,
-                            lambda l: say("ai", l), sem)
+                            lambda l: say("ai", l), sem,
+                            system_text=stream_system)
 
             chunk = [f"---- {e['path']} ({e['size']}B"
                      f"{' head_truncated' if e['head_truncated'] else ''}) ----\n"
                      f"{e['masked']}" for e in entries]
             digest = (_DIGEST_PROMPT + ledger.digest() + "\n"
                       if ledger.findings or total_seen > k else "")
+            batch_hints = (playbook.render_batch_hints([e["path"] for e in entries])
+                           if playbook else "")
             prompt = _BATCH_PROMPT.format(
                 n=len(entries), share=share_name, host=host, digest=digest) \
+                + (batch_hints + "\n" if batch_hints else "") \
                 + (f"OPERATOR FOCUS — the scope is fixed, but pay special "
                    f"attention to: {focus}\n\n" if focus else "") \
                 + "\n".join(chunk)
@@ -477,7 +510,8 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
             session_chars += len(prompt)
             try:
                 text = llm_request(client, policy, messages,
-                                   lambda l: say("ai", l), sem)
+                                   lambda l: say("ai", l), sem,
+                                   system_text=stream_system)
             except Exception as exc:  # noqa: BLE001 — mark group unresolved
                 for e in entries:
                     ledger.record(e["path"], "UNRESOLVED", f"request failed: {exc}"[:80])
@@ -552,7 +586,8 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
                 messages + [{"role": "user", "content":
                              f"These files were never analyzed:\n{listed}\n"
                              "Output one FILE: line each."}],
-                lambda l: say("ai", l), sem)
+                lambda l: say("ai", l), sem,
+                system_text=stream_system)
             verdicts, _ = parse_batch_response(text)
             for path in unresolved:
                 verdict = verdicts.get(_norm(path))
@@ -572,7 +607,8 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
     try:
         reduce_text = llm_request(client_factory(), policy,
                                   [{"role": "user", "content": reduce_prompt}],
-                                  lambda l: say("ai", l), sem)
+                                  lambda l: say("ai", l), sem,
+                                  system_text=stream_system)
     except Exception as exc:  # noqa: BLE001
         reduce_text = f"(reduce failed: {exc} — see ledger above)"
 
@@ -589,6 +625,8 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
         restore_findings(findings, masker)
     elif masker is not None:
         restore_findings(findings, masker, restore_values=False)
+    if playbook is not None:
+        playbook.annotate_findings(findings)
     for f in findings:
         f.setdefault("host", host)
         f["share"] = share_name

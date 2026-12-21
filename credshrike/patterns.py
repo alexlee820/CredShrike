@@ -184,12 +184,15 @@ RELAY_NAME_CONTAINS = ("cisco", "router", "firewall", "switch",
                        "unattend", "sysprep")   # net-config + unattend family
 RELAY_CERT_ENDINGS = ("_rsa", "_dsa", "_ed25519", "_ecdsa")
 
+from .doc_extract import DOCUMENT_EXTS
+
 # --- layer 4: wide-net contains (green) ------------------------------------- #
 GREEN_CONTAINS = ("passw", "secret", "credential", "thycotic", "cyberark",
                   "connectionstring")           # + CredShrike extra
 
 
-def triage(path: str) -> dict:
+def triage(path: str, *, scan_documents: bool = True,
+           extra_discard_names=None, extra_relay_exts=None) -> dict:
     """Snaffler-structured classification of one walked file.
 
     Returns one of:
@@ -204,12 +207,22 @@ def triage(path: str) -> dict:
     stem = name.split(".", 1)[0]
     ext = "." + name.rsplit(".", 1)[-1] if "." in name else ""
 
-    if name in DISCARD_NAMES:
+    discard_names = DISCARD_NAMES | {n.lower() for n in (extra_discard_names or ())}
+    if name in discard_names:
         return {"kind": "discard", "reason": f"known false positive: {name}"}
     if ext in DISCARD_EXTS:
         return {"kind": "discard", "reason": f"junk extension {ext}"}
 
-    relay = (name in RELAY_NAMES or ext in RELAY_EXTS
+    relay_exts = RELAY_EXTS
+    if scan_documents:
+        relay_exts = relay_exts | DOCUMENT_EXTS
+    if extra_relay_exts:
+        relay_exts = relay_exts | {
+            (e.lower() if e.startswith(".") else "." + e.lower())
+            for e in extra_relay_exts if e
+        }
+
+    relay = (name in RELAY_NAMES or ext in relay_exts
              or any(name.endswith(ending) for ending in RELAY_CERT_ENDINGS)
              or any(word in name for word in RELAY_NAME_CONTAINS))
 

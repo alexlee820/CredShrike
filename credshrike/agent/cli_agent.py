@@ -99,6 +99,18 @@ def _load_policy(args) -> Policy:
         policy.cache_ttl_hours = float(args.cache_ttl_hours)
     if getattr(args, "no_content_cache", False):
         policy.cache_content = False
+    if getattr(args, "exclude_hosts", None):
+        policy.exclude_hosts = [h.strip() for h in args.exclude_hosts.split(",") if h.strip()]
+    if getattr(args, "skip_dc", False):
+        policy.skip_dc = True
+    if getattr(args, "scan_documents", None) is not None:
+        policy.scan_documents = bool(args.scan_documents)
+    if getattr(args, "doc_max_mb", None) is not None:
+        policy.doc_max_file_bytes = int(float(args.doc_max_mb) * 1024 * 1024)
+    if getattr(args, "playbook", None):
+        policy.playbook_path = args.playbook
+    if getattr(args, "use_playbook", None) is not None:
+        policy.use_playbook = bool(args.use_playbook)
     if getattr(args, "skip_exts", None) is not None:
         raw = args.skip_exts.strip().lower()
         if raw == "none" or raw == "":
@@ -688,6 +700,27 @@ def register(subparsers) -> None:
                         "files streamed to the LLM)")
     p.add_argument("--no-analysis-triage", dest="analysis_triage", action="store_false",
                    help="read every non-skip-ext file (default)")
+    p.add_argument("--exclude-hosts", default=None, metavar="HOSTS",
+                   help="comma-separated hosts/IPs/wildcards to exclude from SMB "
+                        "scanning (e.g. 'sql*,backup01.corp.local,10.0.0.5')")
+    p.add_argument("--skip-dc", action="store_true",
+                   help="do NOT scan Domain Controllers over SMB (AD LDAP/ADWS "
+                        "computer discovery on --dc still runs normally)")
+    p.add_argument("--scan-documents", dest="scan_documents", action="store_true",
+                   default=None,
+                   help="include PDF, Word, Excel, PowerPoint, OpenDocument and RTF "
+                        "files in triage & extraction (on by default)")
+    p.add_argument("--no-scan-documents", dest="scan_documents", action="store_false",
+                   help="disable automatic PDF/Word/Excel document scanning in triage")
+    p.add_argument("--doc-max-mb", type=float, default=None, metavar="MB",
+                   help="max container download size in MiB for binary documents "
+                        "(.pdf/.docx/.xlsx/.xls/.doc) before extraction (default 5)")
+    p.add_argument("--playbook", default=None, metavar="PATH",
+                   help="path to a distilled experience playbook YAML "
+                        "(default ~/.credshrike/playbook.yaml)")
+    p.add_argument("--no-playbook", dest="use_playbook", action="store_false",
+                   default=None,
+                   help="disable injecting the distilled experience playbook")
     p.add_argument("--context-limit", type=int, default=None,
                    help="your model's context window in tokens (e.g. 128000 for "
                         "GLM). When the conversation passes 75%% of it, old tool "

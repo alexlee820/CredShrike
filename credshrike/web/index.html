@@ -360,6 +360,66 @@
     background: var(--border-subtle);
   }
 
+  /* ==================== Skip-DC Guard Button ==================== */
+  .guard-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-top: 12px;
+    padding: 10px 14px;
+    border-radius: var(--radius);
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .dc-guard-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 14px;
+    border-radius: 8px;
+    font: 600 12.5px/1 var(--sans);
+    background: var(--bg-elevated);
+    color: var(--fg-muted);
+    border: 1px solid var(--border-hover);
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+  .dc-guard-btn:hover { color: var(--fg); border-color: var(--accent); }
+  .dc-guard-btn.active {
+    background: var(--warn-soft);
+    color: var(--warn);
+    border-color: rgba(251, 191, 36, 0.55);
+    box-shadow: 0 0 14px rgba(251, 191, 36, 0.15);
+  }
+  .guard-note { font-size: 11.5px; color: var(--fg-dim); }
+  .rule-item {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 11px;
+    border-radius: 8px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    margin-bottom: 8px;
+  }
+  .rule-item-text { font-size: 12.5px; color: var(--fg); line-height: 1.4; }
+  .rule-meta { font-size: 11px; color: var(--fg-dim); font-family: var(--mono); margin-top: 3px; }
+  .prompt-preview {
+    background: var(--bg-terminal);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+    font: 12px/1.55 var(--mono);
+    color: var(--fg-muted);
+    white-space: pre-wrap;
+    min-height: 150px;
+    max-height: 320px;
+    overflow-y: auto;
+  }
+
   /* ==================== Preset Cards ==================== */
   .preset-grid {
     display: grid;
@@ -903,6 +963,10 @@
       <span>Runs &amp; History</span>
       <span id="historyCount" class="nav-count">0</span>
     </button>
+    <button type="button" class="nav-tab" data-view="knowledge">
+      <span>Knowledge</span>
+      <span id="playbookCount" class="nav-count">0</span>
+    </button>
   </nav>
 
   <div class="topbar-right">
@@ -951,7 +1015,7 @@
         </button>
       </div>
 
-      <div class="grid3">
+      <div class="grid2">
         <div class="field" id="dcFieldWrap">
           <label for="dc">DC <span class="label-hint">domain queries</span></label>
           <input id="dc" class="mono-input" placeholder="dc01.corp.local"/>
@@ -967,6 +1031,22 @@
         <div class="field" id="hostFieldWrap">
           <label for="host">Host(s) <span class="label-hint">comma-sep · empty = all</span></label>
           <input id="host" class="mono-input" placeholder="filesrv01.corp.local"/>
+        </div>
+        <div class="field">
+          <label for="excludeHosts">Exclude host(s) <span class="label-hint">comma-sep or wildcards · escape hosts</span></label>
+          <input id="excludeHosts" class="mono-input" placeholder="sql*, backup01.corp.local, 10.0.0.5"/>
+        </div>
+        <div class="field full">
+          <div class="guard-bar">
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+              <input type="checkbox" id="skipDc" class="hidden"/>
+              <button type="button" id="skipDcBtn" class="dc-guard-btn" aria-pressed="false">
+                <span id="skipDcIcon">🛡</span>
+                <span id="skipDcLabel">Skip Domain Controllers: OFF</span>
+              </button>
+              <span class="guard-note" id="skipDcNote">Click to prevent reading/scanning any Domain Controller over SMB (AD LDAP/ADWS discovery still works).</span>
+            </div>
+          </div>
         </div>
         <div class="field full" id="goalWrap">
           <label for="goal" id="goalLabel">Focus (optional — extra instructions for the analysis)</label>
@@ -1163,6 +1243,28 @@
               <span class="switch-track"></span>
             </span>
           </label>
+
+          <label class="toggle-row" for="scanDocuments">
+            <div class="toggle-copy">
+              <span class="toggle-title">Scan PDF, Word &amp; Excel documents</span>
+              <span class="toggle-desc">Extract &amp; analyze <code>.pdf</code>, <code>.xlsx/.xlsm/.xlsb/.xls</code>, <code>.docx/.doc</code>, <code>.pptx</code>, <code>.ods/.odt/.rtf</code>.</span>
+            </div>
+            <span class="switch">
+              <input type="checkbox" id="scanDocuments" checked/>
+              <span class="switch-track"></span>
+            </span>
+          </label>
+
+          <label class="toggle-row" for="usePlaybook">
+            <div class="toggle-copy">
+              <span class="toggle-title">Inject distilled experience playbook</span>
+              <span class="toggle-desc">Feed approved rules &amp; file-type hints from the Knowledge tab into the scanning AI.</span>
+            </div>
+            <span class="switch">
+              <input type="checkbox" id="usePlaybook" checked/>
+              <span class="switch-track"></span>
+            </span>
+          </label>
         </div>
       </div>
 
@@ -1277,6 +1379,10 @@
             <label for="maxHosts">Max hosts <span class="label-hint">0 = all</span></label>
             <input id="maxHosts" type="number" min="0" placeholder="0"/>
           </div>
+          <div class="field">
+            <label for="docMaxMb">Max document size <span class="label-hint">MiB · PDF/Office container</span></label>
+            <input id="docMaxMb" type="number" min="1" placeholder="5"/>
+          </div>
           <div class="field full">
             <label for="redact">Redact literals <span class="label-hint">comma-separated strings masked before LLM</span></label>
             <input id="redact" class="mono-input" placeholder="ProjectX,10.0.0.5"/>
@@ -1286,8 +1392,8 @@
             <textarea id="redactPatterns" placeholder="password\s*=\s*(\S+)"></textarea>
           </div>
           <div class="field full">
-            <label for="skipExts">Skip extensions <span class="label-hint">comma-separated · type 'none' to read all</span></label>
-            <input id="skipExts" class="mono-input" value=".rar,.7z,.zip,.exe,.msi,.dll,.iso,.vhd,.vhdx,.vmdk,.img,.wim,.mp3,.mp4,.avi,.mkv,.wav,.jpg,.jpeg,.png,.gif,.bmp,.ico,.svg,.doc,.xls,.ppt,.pst,.ost,.ttf,.otf,.woff,.fon,.cab,.msu,.appx,.jar,.war,.db,.sqlite,.mdf,.ndf,.psd,.ai"/>
+            <label for="skipExts">Skip extensions <span class="label-hint">comma-separated · type 'none' to read all (PDF/Word/Excel enabled)</span></label>
+            <input id="skipExts" class="mono-input" value=".rar,.7z,.zip,.exe,.msi,.dll,.iso,.vhd,.vhdx,.vmdk,.img,.wim,.mp3,.mp4,.avi,.mkv,.wav,.jpg,.jpeg,.png,.gif,.bmp,.ico,.svg,.pst,.ost,.ttf,.otf,.woff,.fon,.cab,.msu,.appx,.jar,.war,.db,.sqlite,.mdf,.ndf,.psd,.ai"/>
           </div>
         </div>
       </div>
@@ -1509,6 +1615,114 @@
       </div>
     </div>
   </section>
+
+  <!-- ======================================================================
+       VIEW 4: KNOWLEDGE & DISTILLED PLAYBOOK
+       ====================================================================== -->
+  <section id="view-knowledge" class="view hidden">
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">Experience Consolidation &amp; Distilled AI Playbook</h2>
+          <div class="card-sub">Absorb past scan outcomes &amp; TP/FP feedback into a PasteGuard-sanitized playbook injected into future AI scans</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button type="button" class="btn-secondary btn-sm" id="refreshKnowledgeBtn">⟳ Refresh</button>
+          <button type="button" class="btn-primary btn-sm" id="distillBtn">✦ Ingest runs/ &amp; Distill Playbook</button>
+        </div>
+      </div>
+      <div class="summary-pills" id="expStatsPills">
+        <span class="pill">Loading experience store…</span>
+      </div>
+    </div>
+
+    <div class="two-col">
+      <!-- Record Feedback & Manual Rules -->
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">Record Scan Feedback (Sanitized)</h2>
+          <span class="card-sub">Never stores raw secrets — passed through PasteGuard on save</span>
+        </div>
+        <div class="grid2">
+          <div class="field">
+            <label for="fbVerdict">Verdict</label>
+            <select id="fbVerdict">
+              <option value="fp">False Positive (avoid next time)</option>
+              <option value="tp">True Positive (watch closely)</option>
+              <option value="missed">Missed Finding (improve recall)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="fbCategory">Category</label>
+            <select id="fbCategory">
+              <option value="credential">credential</option>
+              <option value="pii">pii</option>
+              <option value="financial">financial</option>
+              <option value="network_info">network_info</option>
+              <option value="weak_acl">weak_acl</option>
+              <option value="sensitive_file">sensitive_file</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="fbPath">File path or extension</label>
+            <input id="fbPath" class="mono-input" placeholder="e.g. IT/deploy.ps1 or .xlsx"/>
+          </div>
+          <div class="field">
+            <label for="fbReason">Reason tag</label>
+            <input id="fbReason" placeholder="e.g. example/doc, base64-cfg, hidden-sheet"/>
+          </div>
+          <div class="field full">
+            <label for="fbNote">Lesson / pattern description</label>
+            <textarea id="fbNote" style="min-height:54px" placeholder="Describe the structural pattern (no real passwords!) — e.g. 'Check column C/D in onboarding .xlsx files for VPN PINs'"></textarea>
+          </div>
+        </div>
+        <div style="margin-top:12px;display:flex;justify-content:flex-end;gap:8px;align-items:center">
+          <span id="fbStatus" class="card-sub"></span>
+          <button type="button" class="btn-primary btn-sm" id="saveFeedbackBtn">Save Feedback</button>
+        </div>
+      </div>
+
+      <!-- Rendered AI Prompt Preview -->
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">Active AI Prompt Injection Preview</h2>
+          <span class="card-sub">Static system prefix (prompt-cache friendly)</span>
+        </div>
+        <div id="promptPreview" class="prompt-preview">(No distilled rules yet — record feedback or click "Ingest runs/ &amp; Distill Playbook".)</div>
+      </div>
+    </div>
+
+    <div class="two-col">
+      <!-- Distilled Rules Manager -->
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">Playbook Rules (Toggle On/Off)</h2>
+          <span class="card-sub">Only enabled rules are sent to the scanning AI</span>
+        </div>
+        <div class="sub-divider" style="margin-top:0">Avoid False Positives</div>
+        <div id="fpRulesList"><div class="card-sub">None yet.</div></div>
+        <div class="sub-divider">Watch Patterns</div>
+        <div id="tpRulesList"><div class="card-sub">None yet.</div></div>
+      </div>
+
+      <!-- Draft Noisy Files & Observed Extension Stats -->
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">Noisy File Candidates &amp; Extension Yield</h2>
+          <span class="card-sub">Approve a filename to skip it in future Snaffler triage</span>
+        </div>
+        <div class="sub-divider" style="margin-top:0">Proposed Discard Names (Draft → Approved)</div>
+        <div id="discardDraftsList"><div class="card-sub">None proposed yet.</div></div>
+        <div class="sub-divider">Observed File Extensions</div>
+        <div style="overflow-x:auto">
+          <table class="runs-table">
+            <thead><tr><th>Ext</th><th>Reads</th><th>Found</th><th>Clean</th></tr></thead>
+            <tbody id="extStatsBody"><tr><td colspan="4" class="empty-row">No observations yet.</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
 </main>
 
 <!-- Sticky Launch Bar (visible on Configure view) -->
@@ -1540,7 +1754,7 @@ function esc(s) {
 /* ==================== Workspace View Navigation ==================== */
 function switchView(view) {
   currentView = view;
-  for (const v of ['configure', 'monitor', 'history']) {
+  for (const v of ['configure', 'monitor', 'history', 'knowledge']) {
     $('view-' + v).classList.toggle('hidden', v !== view);
   }
   document.querySelectorAll('.nav-tab').forEach(btn => {
@@ -1548,6 +1762,7 @@ function switchView(view) {
   });
   $('launchBar').classList.toggle('hidden', view !== 'configure');
   if (view === 'history') loadAllHistory();
+  if (view === 'knowledge') loadKnowledge();
 }
 
 document.querySelectorAll('.nav-tab').forEach(btn => {
@@ -1641,11 +1856,35 @@ document.querySelectorAll('#advTabs .subtab').forEach(btn => {
   };
 });
 
+/* ==================== Skip Domain Controllers Guard Button ==================== */
+function syncSkipDcUI() {
+  const on = $('skipDc').checked;
+  const btn = $('skipDcBtn');
+  btn.classList.toggle('active', on);
+  btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  $('skipDcLabel').textContent = on
+    ? 'Skip Domain Controllers: ON (DC SMB Blocked)'
+    : 'Skip Domain Controllers: OFF';
+  $('skipDcNote').textContent = on
+    ? 'Protected: Domain Controllers will NOT be read or scanned over SMB (LDAP/ADWS computer discovery still runs).'
+    : 'Click to prevent reading/scanning any Domain Controller over SMB (AD LDAP/ADWS discovery still works).';
+  updateConfigSummary();
+}
+$('skipDcBtn').onclick = () => {
+  $('skipDc').checked = !$('skipDc').checked;
+  syncSkipDcUI();
+};
+$('skipDc').onchange = syncSkipDcUI;
+
 function updateConfigSummary() {
   const pills = [];
   const triage = $('analysisTriage').checked;
   const mode = triage ? 'stream' : $('analysisMode').value;
   pills.push(`<span class="pill on">${mode}${triage ? ' + triage' : ''}</span>`);
+  if ($('scanDocuments').checked) pills.push(`<span class="pill on">PDF/Word/Excel</span>`);
+  if ($('usePlaybook').checked) pills.push(`<span class="pill on">Playbook ON</span>`);
+  if ($('skipDc').checked) pills.push(`<span class="pill warn">Skip DC</span>`);
+  if ($('excludeHosts').value.trim()) pills.push(`<span class="pill warn">Excluded hosts</span>`);
   const maskParts = [];
   if ($('maskPii').checked) maskParts.push('PII');
   if ($('maskSecrets').checked) maskParts.push('Secrets');
@@ -1662,10 +1901,12 @@ function updateConfigSummary() {
   $('cfgSummaryPills').innerHTML = pills.join('');
 }
 
-for (const id of ['analysisMode', 'analysisTriage', 'maskPii', 'maskSecrets', 'maskSemantic',
+for (const id of ['analysisMode', 'analysisTriage', 'scanDocuments', 'usePlaybook', 'excludeHosts',
+                  'maskPii', 'maskSecrets', 'maskSemantic',
                   'debugMode', 'maxReadMiB', 'maxToolCalls', 'wallClock']) {
   $(id).addEventListener('change', updateConfigSummary);
 }
+$('excludeHosts').addEventListener('input', updateConfigSummary);
 
 /* ==================== Monitor Output Dock Tabs ==================== */
 function switchDock(name) {
@@ -1799,6 +2040,11 @@ $('startBtn').onclick = async () => {
     resume_dir: $('resumeRun').value || '',
     goal: $('goal').value.trim(),
     host: $('host').value.trim(), dc: $('dc').value.trim(),
+    exclude_hosts: $('excludeHosts').value.trim(),
+    skip_dc: $('skipDc').checked,
+    scan_documents: $('scanDocuments').checked,
+    doc_max_mb: $('docMaxMb').value || '',
+    use_playbook: $('usePlaybook').checked,
     domain_source: $('domainSource').value,
     auth_type: $('authType').value, username: $('username').value.trim(),
     domain: $('domain').value.trim(),
@@ -2005,12 +2251,15 @@ async function poll() {
       ? `<span class="pill ok">PasteGuard ON</span>` : '';
     const modeLabel = c.analysis_mode
       ? `<span class="pill">${esc(c.analysis_mode)}${c.analysis_triage ? ' + triage' : ''}</span>` : '';
+    const dcLabel = c.skip_dc ? `<span class="pill warn">🛡 Skip DC</span>` : '';
+    const exLabel = (c.exclude_hosts && c.exclude_hosts.length)
+      ? `<span class="pill warn">Excluded: ${c.exclude_hosts.length}</span>` : '';
     $('ctxLine').innerHTML =
       `<b>${esc(c.principal)}</b>` +
       `<span class="pill">${esc(c.auth_type)}</span>` +
       `<span class="transport-badge ${esc(t)}">${tLabel}</span>` +
       `<span><b>${esc(c.model)}</b> @ ${esc(c.endpoint)}${c.thinking === 'off' ? ' (thinking off)' : ''}</span>` +
-      modeLabel + maskLabel +
+      modeLabel + maskLabel + dcLabel + exLabel +
       (c.read_gate && c.read_gate !== 'none' ? `<span class="pill warn">gate=${esc(c.read_gate)}</span>` : '');
   }
 
@@ -2070,12 +2319,162 @@ async function poll() {
   }
 }
 
+/* ==================== Knowledge & Distilled Playbook ==================== */
+function renderPlaybookData(data) {
+  const st = data.stats || {};
+  const fb = st.feedback || {};
+  const pb = data.playbook || {};
+  const rules = pb.prompt_rules || {};
+  const fpRules = rules.avoid_false_positives || [];
+  const tpRules = rules.watch_patterns || [];
+  const discards = (pb.triage || {}).extra_discard_names || [];
+  const activeCount = fpRules.filter(r => r.enabled !== false).length
+                    + tpRules.filter(r => r.enabled !== false).length;
+  $('playbookCount').textContent = String(activeCount);
+
+  $('expStatsPills').innerHTML =
+    `<span class="pill on">File observations: ${st.total_observations || 0}</span>` +
+    `<span class="pill ok">True Positives: ${fb.tp || 0}</span>` +
+    `<span class="pill warn">False Positives: ${fb.fp || 0}</span>` +
+    `<span class="pill">Missed: ${fb.missed || 0}</span>` +
+    `<span class="pill on">Active AI rules: ${activeCount}</span>`;
+
+  $('promptPreview').textContent = data.rendered_prompt
+    ? data.rendered_prompt.trim()
+    : '(No distilled rules yet — record feedback or click "Ingest runs/ & Distill Playbook".)';
+
+  const renderRuleList = (list, section) => {
+    if (!list.length) return '<div class="card-sub">No rules distilled yet.</div>';
+    return list.map(r => {
+      const on = r.enabled !== false;
+      return `<div class="rule-item">
+        <div>
+          <div class="rule-item-text">${esc(r.rule)}</div>
+          <div class="rule-meta">${esc(r.id || '')} · confidence=${esc(r.confidence || 'med')} · evidence=${r.evidence_count || 1}</div>
+        </div>
+        <button type="button" class="btn-sm ${on ? 'btn-ok' : 'btn-secondary'}"
+                data-toggle-rule="${esc(r.id)}" data-section="${esc(section)}" data-next="${on ? '0' : '1'}">
+          ${on ? 'Enabled' : 'Disabled'}
+        </button>
+      </div>`;
+    }).join('');
+  };
+
+  $('fpRulesList').innerHTML = renderRuleList(fpRules, 'avoid_false_positives');
+  $('tpRulesList').innerHTML = renderRuleList(tpRules, 'watch_patterns');
+  document.querySelectorAll('[data-toggle-rule]').forEach(btn => {
+    btn.onclick = async () => {
+      const res = await fetch('/api/experience/playbook', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          action: 'toggle_rule',
+          section: btn.dataset.section,
+          id: btn.dataset.toggleRule,
+          enabled: btn.dataset.next === '1',
+        })
+      });
+      if (res.ok) loadKnowledge();
+    };
+  });
+
+  if (!discards.length) {
+    $('discardDraftsList').innerHTML = '<div class="card-sub">No chronic zero-yield files proposed yet.</div>';
+  } else {
+    $('discardDraftsList').innerHTML = discards.map(d => {
+      const ok = Boolean(d.approved);
+      return `<div class="rule-item">
+        <div>
+          <div class="rule-item-text mono">${esc(d.name)}</div>
+          <div class="rule-meta">${esc(d.reason || '')}</div>
+        </div>
+        <button type="button" class="btn-sm ${ok ? 'btn-ok' : 'btn-secondary'}"
+                data-toggle-discard="${esc(d.name)}" data-next="${ok ? '0' : '1'}">
+          ${ok ? 'Approved' : 'Draft (approve)'}
+        </button>
+      </div>`;
+    }).join('');
+    document.querySelectorAll('[data-toggle-discard]').forEach(btn => {
+      btn.onclick = async () => {
+        const res = await fetch('/api/experience/playbook', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            action: 'toggle_discard',
+            name: btn.dataset.toggleDiscard,
+            approved: btn.dataset.next === '1',
+          })
+        });
+        if (res.ok) loadKnowledge();
+      };
+    });
+  }
+
+  const exts = st.extensions || [];
+  $('extStatsBody').innerHTML = exts.length
+    ? exts.map(e => `<tr>
+        <td class="mono">${esc(e.ext)}</td>
+        <td class="mono">${e.reads}</td>
+        <td class="mono" style="color:var(--ok)">${e.found_count}</td>
+        <td class="mono" style="color:var(--fg-dim)">${e.clean_count}</td>
+      </tr>`).join('')
+    : '<tr><td colspan="4" class="empty-row">No observations ingested yet.</td></tr>';
+}
+
+async function loadKnowledge() {
+  try {
+    const res = await fetch('/api/experience');
+    if (res.ok) renderPlaybookData(await res.json());
+  } catch (e) { /* best effort */ }
+}
+
+$('refreshKnowledgeBtn').onclick = loadKnowledge;
+
+$('distillBtn').onclick = async () => {
+  $('distillBtn').disabled = true;
+  try {
+    const res = await fetch('/api/experience/distill', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({})
+    });
+    if (res.ok) renderPlaybookData(await res.json());
+  } finally {
+    $('distillBtn').disabled = false;
+  }
+};
+
+$('saveFeedbackBtn').onclick = async () => {
+  const path = $('fbPath').value.trim();
+  if (!path) { $('fbStatus').textContent = 'Enter a file path or extension first.'; return; }
+  const res = await fetch('/api/experience/feedback', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      verdict: $('fbVerdict').value,
+      category: $('fbCategory').value,
+      path,
+      reason_tag: $('fbReason').value.trim(),
+      note: $('fbNote').value.trim(),
+    })
+  });
+  if (res.ok) {
+    $('fbPath').value = '';
+    $('fbReason').value = '';
+    $('fbNote').value = '';
+    $('fbStatus').textContent = 'Saved (sanitized). Click Distill to update playbook.';
+    loadKnowledge();
+  }
+};
+
 /* ==================== Initial Boot ==================== */
 syncPresetUI();
 syncAuthUI();
 syncProtoUI();
+syncSkipDcUI();
 updateConfigSummary();
 loadResumeRuns();
+loadKnowledge();
 </script>
 </body>
 </html>

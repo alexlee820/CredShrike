@@ -158,40 +158,16 @@ DEFAULT_SKIP_EXTENSIONS = {
     ".psd", ".ai",
 }
 
-# Office formats we CAN extract text from (OOXML = ZIP containing XML)
-_OFFICE_EXTRACTABLE = {".docx", ".xlsx", ".pptx"}
+# Document formats we extract text from (PDF, Excel, Word, PowerPoint, ODF, RTF)
+from ..doc_extract import (DOCUMENT_EXTS as _OFFICE_EXTRACTABLE,
+                           decode_text_bytes as _decode_text_bytes,
+                           extract_document as _extract_document,
+                           is_binary_document as _is_binary_document)
 
 
-def _extract_office_text(raw_bytes: bytes, ext: str) -> str:
-    """Extract readable text from Office files (.docx/.xlsx/.pptx) by
-    unzipping the OOXML container and pulling text from the XML inside."""
-    import io
-    import re
-    import zipfile
-
-    try:
-        zf = zipfile.ZipFile(io.BytesIO(raw_bytes))
-    except Exception:  # noqa: BLE001 — not a valid zip
-        return ""
-
-    parts: list[str] = []
-    if ext == ".docx":
-        for name in ("word/document.xml", "word/footnotes.xml"):
-            if name in zf.namelist():
-                xml = zf.read(name).decode("utf-8", errors="replace")
-                parts.extend(re.findall(r"<w:t[^>]*>([^<]+)</w:t>", xml))
-    elif ext == ".xlsx":
-        for name in zf.namelist():
-            if name == "xl/sharedStrings.xml" or name.startswith("xl/comments"):
-                xml = zf.read(name).decode("utf-8", errors="replace")
-                parts.extend(re.findall(r"<t[^>]*>([^<]+)</t>", xml))
-    elif ext == ".pptx":
-        for name in sorted(zf.namelist()):
-            if (name.startswith("ppt/slides/slide") or
-                    name.startswith("ppt/notesSlides/")) and name.endswith(".xml"):
-                xml = zf.read(name).decode("utf-8", errors="replace")
-                parts.extend(re.findall(r"<a:t>([^<]+)</a:t>", xml))
-    return "\n".join(parts)
+def _extract_office_text(raw_bytes: bytes, ext: str, max_chars: int = 32768) -> str:
+    """Extract readable text from PDF, Word, Excel, PowerPoint, ODF, and RTF."""
+    return _extract_document(raw_bytes, ext, max_chars=max_chars).text
 
 
 def _walk_share_files(smb_session, share_name: str, depth: int,
@@ -387,30 +363,41 @@ def _dump_single_share(session, host: str, share_name: str,
         thread_name = threading.current_thread().name
         short_thread = thread_name.rsplit("_", 1)[-1] if "_" in thread_name else thread_name
         ext = "." + path.rsplit(".", 1)[-1].lower() if "." in path else ""
+        doc_cap = int(getattr(policy, "doc_max_file_bytes", 5 * 1024 * 1024))
+        is_bin_doc = _is_binary_document(ext)
+        file_size = int(file_info.get("size") or 0)
+        if is_bin_doc and doc_cap > 0 and file_size > doc_cap:
+            echo(f"  ! [T{short_thread}] {path} oversize document ({file_size}B > {doc_cap}B)")
+            return path, {
+                "content": f"[OVERSIZE DOCUMENT {ext} ({file_size // 1024} KiB > {doc_cap // 1024} KiB cap) — inspect manually]",
+                "size": file_size, "head_truncated": True,
+            }, 0
+        read_limit = max(per_file, doc_cap) if is_bin_doc else per_file
         reader = smb_pool.get()   # borrow a connection
         try:
             echo(f"  ⟐ [T{short_thread}] {path}")
-            read = reader.read_file(share_name, path, max_bytes=per_file)
+            read = reader.read_file(share_name, path, max_bytes=read_limit)
             data = _b64.b64decode(read.get("content_b64", ""))
             echo(f"  ✓ [T{short_thread}] {path} ({len(data)}B)")
 
             entry = None
             if ext in _OFFICE_EXTRACTABLE and data:
-                text = _extract_office_text(data, ext)
+                res = _extract_document(data, ext, max_chars=max(per_file, 16384))
+                text = res.text
                 if text:
-                    echo(f"  ✓ [T{short_thread}] extracted {len(text)} chars from {path}")
+                    echo(f"  ✓ [T{short_thread}] extracted {len(text)} chars from {path} ({res.method})")
                 entry = {"content": text if text else f"(empty {ext})",
                          "size": file_info["size"],
-                         "head_truncated": len(data) >= per_file}
+                         "head_truncated": bool(res.truncated)}
             else:
-                entry = {"content": data.decode("utf-8", errors="replace"),
+                entry = {"content": _decode_text_bytes(data),
                          "size": file_info["size"],
                          "head_truncated": len(data) >= per_file}
             # cache-hit bytes never left the machine — budget stays intact
             return path, entry, len(data) if read.get("cache_hit") else 0
         except Exception as exc:  # noqa: BLE001
             echo(f"  ! [T{short_thread}] {path} FAILED — {str(exc)[:60]}")
-            return path, None
+            return path, None, 0
         finally:
             smb_pool.put(reader)   # return the connection
 
@@ -1281,7 +1268,32 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
         echo(f"[domain] run dir: {run_dir}")
         echo(f"[domain] interrupted? continue exactly here with "
              f"--resume {run_dir}")
-    hosts = [c.dns_name or c.cn for c in computers]
+
+    # Filter excluded hosts & Domain Controllers (skip_dc) BEFORE sweeping,
+    # while recording skipped entries transparently in the coverage matrix.
+    from ..domain.base import host_exclusion_reason
+    comp_by_host = {(c.dns_name or c.cn): c for c in computers}
+    exclude_hosts = list(getattr(policy, "exclude_hosts", None) or [])
+    skip_dc = bool(getattr(policy, "skip_dc", False))
+    all_hosts = [c.dns_name or c.cn for c in computers]
+    hosts: list[str] = []
+    excluded_entries: list[dict] = []
+    for h in all_hosts:
+        reason = host_exclusion_reason(
+            h, exclude_hosts, record=comp_by_host.get(h),
+            skip_dc=skip_dc, dc_hint=dc, known_dcs=computers)
+        if reason:
+            note = ("Domain Controller skipped (skip_dc)" if reason == "skipped-dc"
+                    else "Excluded by exclude_hosts policy")
+            excluded_entries.append({
+                "host": h, "status": reason, "error": note,
+                "shares": [], "findings": [], "report_md": "",
+                "audit_path": "", "html": "", "tool_calls": 0,
+                "bytes_read": 0, "shares_done": [],
+            })
+        else:
+            hosts.append(h)
+
     if max_hosts:
         hosts = hosts[:max_hosts]
     manifest.data["hosts_order"] = list(hosts)
@@ -1301,9 +1313,10 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
                f"auto → ldap (389) [requested: {domain_source}]"
     _print_config_banner(credential, policy, dc, domain_source, concurrency, echo)
     echo(f"[domain] TRANSPORT: {transport} — querying domain computers")
-    if max_hosts:
-        hosts = hosts[:max_hosts]
-    echo(f"[domain] {len(computers)} computer(s) in scope — sweeping {len(hosts)}"
+    for ex in excluded_entries:
+        echo(f"[domain] {ex['host']}: SKIPPED — {ex['error']}")
+    echo(f"[domain] {len(computers)} computer(s) discovered — sweeping {len(hosts)}"
+         + (f", {len(excluded_entries)} skipped/excluded" if excluded_entries else "")
          + (f" (read_threads={concurrency})" if concurrency > 1 else ""))
     if concurrency > 1:
         echo(f"[domain] PARALLEL FILE READS: {concurrency} threads per share — "
@@ -1386,6 +1399,7 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
                               total_bytes=sum(r["bytes_read"] for r in results),
                               total_calls=sum(r["tool_calls"] for r in results))
 
+    all_results = results + excluded_entries
     merged = merge_findings([f for r in results for f in r["findings"]])
     context = {"principal": credential.redacted()["principal"],
                "auth_type": credential.redacted()["auth_type"],
@@ -1395,15 +1409,16 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
                "collection": _collection_label(policy, None)}
     index_path = os.path.join(run_dir, "index.html")
     from ..report import write_domain_index
-    write_domain_index(index_path, context=context, hosts=results,
+    write_domain_index(index_path, context=context, hosts=all_results,
                        merged=merged, computers=[c.to_dict() for c in computers])
 
     manifest.mark_complete()
     done = sum(1 for r in results if r["status"] == "done")
     n_creds = len(merged["credentials"])
     elapsed = int(time.time() - started)
-    echo(f"[domain] sweep complete: {done}/{len(results)} hosts swept, "
-         f"{n_creds} unique credential(s), {elapsed}s — index: {index_path}")
+    echo(f"[domain] sweep complete: {done}/{len(results)} hosts swept"
+         + (f" ({len(excluded_entries)} skipped/excluded)" if excluded_entries else "")
+         + f", {n_creds} unique credential(s), {elapsed}s — index: {index_path}")
     from ..smb_session import active_inventory_cache
     cache = active_inventory_cache()
     cache_stats = cache.stats() if cache is not None else None
@@ -1411,7 +1426,7 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
         echo(f"[cache] {cache_stats['hits']} hit(s) / {cache_stats['misses']} "
              f"miss(es), {cache_stats['bytes_served'] // 1024} KiB served "
              f"from {cache_stats['db_path']}")
-    return {"hosts": results, "merged": merged, "index_html": index_path,
+    return {"hosts": all_results, "merged": merged, "index_html": index_path,
             "run_dir": run_dir, "computers": [c.to_dict() for c in computers],
             "resumed": resumed, "cache": cache_stats}
 

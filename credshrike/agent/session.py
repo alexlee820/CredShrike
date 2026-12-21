@@ -129,10 +129,27 @@ class AgentSession:
         return entry
 
     # -- scope enforcement ------------------------------------------------- #
+    def host_block_reason(self, host: str) -> Optional[str]:
+        """Return a refusal reason if `host` is blocked by skip_dc, exclude_hosts,
+        or outside allowed_hosts; None if SMB access is permitted."""
+        from ..domain.base import host_exclusion_reason
+        reason = host_exclusion_reason(
+            host,
+            getattr(self.policy, "exclude_hosts", None) or [],
+            skip_dc=bool(getattr(self.policy, "skip_dc", False)),
+            dc_hint=self.dc,
+            known_dcs=self.domain_computers,
+        )
+        if reason == "skipped-dc":
+            return f"host '{host}' blocked by policy (skip_dc — Domain Controllers are excluded from SMB scanning)"
+        if reason == "excluded":
+            return f"host '{host}' excluded by policy (exclude_hosts)"
+        if self.allowed_hosts and host.lower() not in {h.lower() for h in self.allowed_hosts}:
+            return f"host '{host}' outside session scope"
+        return None
+
     def host_allowed(self, host: str) -> bool:
-        if not self.allowed_hosts:
-            return True  # unrestricted session (CLI ran without --host)
-        return host.lower() in {h.lower() for h in self.allowed_hosts}
+        return self.host_block_reason(host) is None
 
     # -- SMB --------------------------------------------------------------- #
     def smb(self, host: str) -> SMBSession:

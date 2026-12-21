@@ -133,8 +133,9 @@ class ToolExecutor:
         # scope + normalization
         if "host" in args:
             host = str(args["host"])
-            if not self.session.host_allowed(host):
-                raise Refused(f"host '{host}' outside session scope")
+            block = self.session.host_block_reason(host)
+            if block:
+                raise Refused(block)
         if "share" in args:
             args["share"] = str(args["share"]).strip("\\/ ").replace("\\", "")
         if "path" in args:

@@ -40,6 +40,21 @@ DEFAULT_POLICY_DICT: dict[str, Any] = {
     "max_total_read_bytes": 10 * 1024 * 1024,
     "wall_clock_seconds": 1800,
     "allowed_hosts": [],                # empty = whatever the CLI passes explicitly
+    # --- host exclusion & DC protection ------------------------------------
+    # exclude_hosts: exact hostnames/IPs or glob wildcards ('sql*', 'dc02.*')
+    # skip_dc: prevent SMB enumeration/reading of Domain Controllers (LDAP/ADWS
+    # computer discovery on --dc still works so non-DC hosts can be swept)
+    "exclude_hosts": [],
+    "skip_dc": False,
+    # --- document scanning (PDF / Word / Excel / OpenDocument / RTF) -------
+    # scan_documents: include DOCUMENT_EXTS in Snaffler triage RELAY_EXTS
+    # doc_max_file_bytes: container download ceiling for binary documents
+    # (ZIP/PDF trailers live at EOF; extracted text is still capped to dump_per_file_bytes)
+    "scan_documents": True,
+    "doc_max_file_bytes": 5 * 1024 * 1024,
+    # --- distilled experience playbook (credshrike/experience.py) ----------
+    "use_playbook": True,
+    "playbook_path": "",                # empty = default ~/.credshrike/playbook.yaml
     # LLM wire protocol: anthropic (Messages API, default) or openai
     # (chat.completions — Ollama/vLLM/LM Studio/OpenRouter/OpenAI; base_url
     # should include /v1). CLI: --api-protocol
@@ -116,14 +131,13 @@ DEFAULT_POLICY_DICT: dict[str, Any] = {
         ".iso", ".vhd", ".vhdx", ".vmdk", ".img", ".wim",       # disk/vm images
         ".mp3", ".mp4", ".avi", ".mkv", ".wav",                  # media
         ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".ico", ".svg", # images
-        ".doc", ".xls", ".ppt",                                   # legacy OLE2 (binary)
         ".pst", ".ost",                                           # outlook (huge)
         ".ttf", ".otf", ".woff", ".fon",                          # fonts
         ".cab", ".msu", ".appx",                                  # windows packages
         ".jar", ".war",                                           # java archives
-        ".db", ".sqlite", ".mdf", ".ndf",                        # databases
+        ".db", ".sqlite", ".mdf", ".ndf",                         # databases
         ".psd", ".ai",                                            # design files
-    ],  # NOTE: .docx/.xlsx/.pptx are NOT skipped — text is extracted from the OOXML zip
+    ],  # NOTE: .pdf/.docx/.xlsx/.xls/.doc/.pptx/.ods/.odt/.rtf are NOT skipped — extracted via doc_extract.py
     # --- debug mode: echo + record FULL tool results (what the model saw) --
     "debug": False,
     # --- streaming (SSE) ----------------------------------------------------
@@ -194,6 +208,12 @@ class Policy:
     max_total_read_bytes: int = DEFAULT_POLICY_DICT["max_total_read_bytes"]
     wall_clock_seconds: int = DEFAULT_POLICY_DICT["wall_clock_seconds"]
     allowed_hosts: list[str] = field(default_factory=list)
+    exclude_hosts: list[str] = field(default_factory=list)
+    skip_dc: bool = DEFAULT_POLICY_DICT["skip_dc"]
+    scan_documents: bool = DEFAULT_POLICY_DICT["scan_documents"]
+    doc_max_file_bytes: int = DEFAULT_POLICY_DICT["doc_max_file_bytes"]
+    use_playbook: bool = DEFAULT_POLICY_DICT["use_playbook"]
+    playbook_path: str = DEFAULT_POLICY_DICT["playbook_path"]
     model: str = DEFAULT_POLICY_DICT["model"]
     max_tokens: int = DEFAULT_POLICY_DICT["max_tokens"]
     read_gate: str = DEFAULT_POLICY_DICT["read_gate"]          # none | ai | size

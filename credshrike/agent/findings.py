@@ -197,7 +197,9 @@ def extract_findings(client, policy, messages: list[dict]) -> list[dict]:
     missing = _expected_usernames(messages) - {
         (f.get("username") or "").split("\\")[-1].lower() for f in findings}
     if not missing:
-        return findings
+        from ..experience import load_active_playbook
+        pb = load_active_playbook(policy)
+        return pb.annotate_findings(findings) if pb is not None else findings
 
     # corrective round over the union: name exactly who is still absent
     corrective_prompt = list(messages) + [
@@ -217,6 +219,11 @@ def extract_findings(client, policy, messages: list[dict]) -> list[dict]:
                 corrective_prompt, bool(getattr(policy, "prompt_cache", False))),
         )
         text = "".join(getattr(b, "text", "") for b in resp.content)
-        return _merge_passes([findings, _sanitize(_parse_findings_json(text))])
+        merged = _merge_passes([findings, _sanitize(_parse_findings_json(text))])
+        from ..experience import load_active_playbook
+        pb = load_active_playbook(policy)
+        return pb.annotate_findings(merged) if pb is not None else merged
     except Exception:  # noqa: BLE001 - union result is still the best we have
-        return findings
+        from ..experience import load_active_playbook
+        pb = load_active_playbook(policy)
+        return pb.annotate_findings(findings) if pb is not None else findings

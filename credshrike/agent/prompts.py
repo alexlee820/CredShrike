@@ -44,7 +44,8 @@ def build_system_prompt(credential: Credential, policy: Policy,
                         hosts: list[str], dc: str) -> str:
     red = credential.redacted()
     from .tools import REGISTRY
-    return TEMPLATE.format(
+    from ..experience import load_active_playbook
+    base = TEMPLATE.format(
         tool_names=", ".join(sorted(REGISTRY)),
         principal=red["principal"],
         auth_type=red["auth_type"],
@@ -59,3 +60,6 @@ def build_system_prompt(credential: Credential, policy: Policy,
                       else f"(files>{policy.flag_oversize_bytes} bytes flagged)"
                       if policy.read_gate == "size" else "(off)")),
     )
+    pb = load_active_playbook(policy, domain=red["domain"] or "")
+    extra = pb.render_system_block() if pb is not None else ""
+    return base + extra

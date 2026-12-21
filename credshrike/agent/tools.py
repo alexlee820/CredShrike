@@ -111,7 +111,13 @@ def _smb_scan_share(ctx: AgentSession, args: dict) -> Any:
     host = args["host"]
     share = args["share"]
     session = ctx.smb(host)
-    patterns = compile_patterns(extra=ctx.policy.scan_extra_patterns,
+    from ..experience import load_active_playbook
+    pb = load_active_playbook(ctx.policy, domain=ctx.credential.domain or "")
+    extra_pats = dict(ctx.policy.scan_extra_patterns or {})
+    if pb is not None and pb.promoted_regexes:
+        for pname, preg in pb.promoted_regexes.items():
+            extra_pats.setdefault(pname, preg)
+    patterns = compile_patterns(extra=extra_pats,
                                 use_defaults=ctx.policy.scan_use_default_patterns)
 
     # Phase 1: parallel walk. The walk-level ext filter IS the discard layer
@@ -135,8 +141,13 @@ def _smb_scan_share(ctx: AgentSession, args: dict) -> Any:
              "bytes_scanned": 0, "scan_errors": 0,
              "files_skipped_ext": len(skipped_junk)}
 
+    scan_docs = bool(getattr(ctx.policy, "scan_documents", True))
+    pb_discards = pb.approved_discard_names() if pb is not None else None
+    pb_relays = pb.extra_relay_exts if pb is not None else None
     for f in file_list:
-        verdict = triage(f["path"])
+        verdict = triage(f["path"], scan_documents=scan_docs,
+                         extra_discard_names=pb_discards,
+                         extra_relay_exts=pb_relays)
         kind = verdict["kind"]
         if kind == "discard":
             # known-FP name (junk extensions were already filtered in the walk)
@@ -167,11 +178,20 @@ def _smb_scan_share(ctx: AgentSession, args: dict) -> Any:
     matches = []
     data_files: list[dict] = []
     per_file = int(ctx.policy.scan_max_file_bytes)
+    doc_cap = int(getattr(ctx.policy, "doc_max_file_bytes", 5 * 1024 * 1024))
+    from ..doc_extract import (decode_text_bytes as _decode_text,
+                               extract_document as _extract_doc,
+                               is_binary_document as _is_bin_doc,
+                               is_extractable_document as _is_ext_doc)
 
     def _scan_one(f):
         reader = pool.get(timeout=30)
         try:
-            read = reader.read_file(share, f["path"], max_bytes=per_file)
+            is_bin = _is_bin_doc(f["path"])
+            if is_bin and doc_cap > 0 and int(f.get("size") or 0) > doc_cap:
+                return f["path"], f["tier"], b"", "oversize document"
+            limit = max(per_file, doc_cap) if is_bin else per_file
+            read = reader.read_file(share, f["path"], max_bytes=limit)
             import base64 as _b64
             data = _b64.b64decode(read.get("content_b64", ""))
             return f["path"], f["tier"], data, None
@@ -191,9 +211,17 @@ def _smb_scan_share(ctx: AgentSession, args: dict) -> Any:
             stats["files_scanned"] += 1
             stats["bytes_scanned"] += len(data)
             ctx.budget.bytes_read += len(data)
-            if is_data_file(path):
+            if is_data_file(path) or _is_ext_doc(path):
                 data_files.append({"path": path, "size": f["size"]})
-            text = data.decode("utf-8", errors="replace")
+            if _is_ext_doc(path) and data:
+                res = _extract_doc(data, path, max_chars=max(per_file, 65536))
+                text = res.text
+                if res.encrypted:
+                    matches.append({"path": path, "tier": "red", "line": 0,
+                                    "pattern": "encrypted_document",
+                                    "snippet": text[:300]})
+            else:
+                text = _decode_text(data)
             for line_no, line_text, pattern_name, g_start, g_end in _find_matches(text, patterns):
                 matches.append({"path": path, "tier": tier, "line": line_no,
                                 "pattern": pattern_name,

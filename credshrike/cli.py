@@ -335,6 +335,8 @@ def build_parser() -> argparse.ArgumentParser:
     register_agent_cli(subs)
     from .webapp import register as register_ui
     register_ui(subs)
+    from .experience import register as register_learn
+    register_learn(subs)
 
     return parser
 
