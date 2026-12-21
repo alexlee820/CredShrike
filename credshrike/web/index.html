@@ -1185,7 +1185,7 @@
 
       <!-- Tab 1: Analysis & Streaming (must precede limits & budgets in DOM) -->
       <div id="adv-analysis" class="subpane">
-        <div class="grid2">
+        <div class="grid3">
           <div class="field">
             <label for="analysisMode">Analysis mode</label>
             <select id="analysisMode">
@@ -1196,6 +1196,14 @@
           <div class="field">
             <label for="maxConcurrentLlm">Concurrent LLM requests <span class="label-hint">stream semaphore</span></label>
             <input id="maxConcurrentLlm" type="number" min="1" placeholder="4"/>
+          </div>
+          <div class="field">
+            <label for="gpoMode">SYSVOL GPO filter <span class="label-hint">when scanning DCs</span></label>
+            <select id="gpoMode">
+              <option value="smart" selected>smart — keep GPO Scripts &amp; GPP XMLs, prune PolicyDefinitions</option>
+              <option value="skip">skip — skip all SYSVOL Group Policy folders</option>
+              <option value="full">full — scan every file in SYSVOL</option>
+            </select>
           </div>
         </div>
 
@@ -1262,6 +1270,17 @@
             </div>
             <span class="switch">
               <input type="checkbox" id="usePlaybook" checked/>
+              <span class="switch-track"></span>
+            </span>
+          </label>
+
+          <label class="toggle-row" for="dedupContent">
+            <div class="toggle-copy">
+              <span class="toggle-title">SHA-256 content dedup (1 GiB cap)</span>
+              <span class="toggle-desc">Reuse prior AI verdict &amp; clone findings when identical files appear across shares/hosts.</span>
+            </div>
+            <span class="switch">
+              <input type="checkbox" id="dedupContent" checked/>
               <span class="switch-track"></span>
             </span>
           </label>
@@ -1884,6 +1903,8 @@ function updateConfigSummary() {
   pills.push(`<span class="pill on">${mode}${triage ? ' + triage' : ''}</span>`);
   if ($('scanDocuments').checked) pills.push(`<span class="pill on">PDF/Word/Excel</span>`);
   if ($('usePlaybook').checked) pills.push(`<span class="pill on">Playbook ON</span>`);
+  pills.push(`<span class="pill">GPO: ${esc($('gpoMode').value)}</span>`);
+  if ($('dedupContent').checked) pills.push(`<span class="pill on">SHA-256 Dedup</span>`);
   if ($('skipDc').checked) pills.push(`<span class="pill warn">Skip DC</span>`);
   if ($('excludeHosts').value.trim()) pills.push(`<span class="pill warn">Excluded hosts</span>`);
   const maskParts = [];
@@ -1902,7 +1923,7 @@ function updateConfigSummary() {
   $('cfgSummaryPills').innerHTML = pills.join('');
 }
 
-for (const id of ['analysisMode', 'analysisTriage', 'scanDocuments', 'usePlaybook', 'excludeHosts',
+for (const id of ['analysisMode', 'analysisTriage', 'scanDocuments', 'usePlaybook', 'gpoMode', 'dedupContent', 'excludeHosts',
                   'maskPii', 'maskSecrets', 'maskSemantic',
                   'debugMode', 'maxReadMiB', 'maxToolCalls', 'wallClock']) {
   $(id).addEventListener('change', updateConfigSummary);
@@ -2046,6 +2067,8 @@ $('startBtn').onclick = async () => {
     scan_documents: $('scanDocuments').checked,
     doc_max_mb: $('docMaxMb').value || '',
     use_playbook: $('usePlaybook').checked,
+    gpo_mode: $('gpoMode').value,
+    dedup_content: $('dedupContent').checked,
     domain_source: $('domainSource').value,
     auth_type: $('authType').value, username: $('username').value.trim(),
     domain: $('domain').value.trim(),
@@ -2321,6 +2344,16 @@ async function poll() {
     $('budgetBarWrap').classList.add('hidden');
     const parts = [];
     if (s.budget_off) parts.push(`<span class="pill on">Budgets: OFF (deterministic sweep)</span>`);
+    const sm = s.scan_metrics || {};
+    if (sm.matched_ext_files) {
+      const top = Object.entries(sm.ext_counts || {})
+        .sort((a, b) => b[1] - a[1]).slice(0, 5)
+        .map(([e, n]) => `${e}:${n}`).join(', ');
+      parts.push(`<span class="pill on">Matched ext files: <b>${sm.matched_ext_files}</b>${top ? ' (' + esc(top) + ')' : ''}</span>`);
+    }
+    if (sm.dedup_hits) {
+      parts.push(`<span class="pill ok">SHA-256 dedup: <b>${sm.dedup_hits}</b></span>`);
+    }
     if (s.audit_path) parts.push(`<span>audit <b>${esc(s.audit_path)}</b></span>`);
     $('kv').innerHTML = parts.join('');
   }

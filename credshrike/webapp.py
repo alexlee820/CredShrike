@@ -83,7 +83,19 @@ class RunState:
         self.stop_event = threading.Event()
         self.stopping = False
         self.resumable = False
+        self.matched_ext_files = 0
+        self.ext_counts: dict[str, int] = {}
+        self.dedup_hits = 0
         self.lock = threading.Lock()
+
+    def record_metric(self, kind: str, ext: str = "") -> None:
+        with self.lock:
+            if kind == "matched":
+                self.matched_ext_files += 1
+                if ext:
+                    self.ext_counts[ext] = self.ext_counts.get(ext, 0) + 1
+            elif kind == "dedup":
+                self.dedup_hits += 1
 
     def push(self, line: str) -> None:
         self.push_event("system", line)
@@ -148,6 +160,11 @@ class RunState:
             "stoppable": True,
             "stopping": self.stopping,
             "resumable": self.resumable,
+            "scan_metrics": {
+                "matched_ext_files": self.matched_ext_files,
+                "ext_counts": dict(self.ext_counts),
+                "dedup_hits": self.dedup_hits,
+            },
             "lines": self.lines[-300:],
             "events": self.events[-400:],
             "report": self.report, "error": self.error,
@@ -259,6 +276,8 @@ def _execute_run(state: RunState) -> None:
             "exclude_hosts": list(getattr(policy, "exclude_hosts", None) or []),
             "scan_documents": bool(getattr(policy, "scan_documents", True)),
             "use_playbook": bool(getattr(policy, "use_playbook", True)),
+            "gpo_mode": str(getattr(policy, "gpo_mode", "smart") or "smart"),
+            "dedup_content": bool(getattr(policy, "dedup_content", True)),
             "budget_off": (
                 policy.max_tool_calls == 0
                 and policy.max_total_read_bytes == 0
@@ -298,7 +317,8 @@ def _execute_run(state: RunState) -> None:
                 echo=state.push, emit=state.push_event,
                 resume_dir=resume_dir,
                 stop_event=state.stop_event,
-                inherit_manifest=True)
+                inherit_manifest=True,
+                metrics_sink=state.record_metric)
             done = sum(1 for h in summary["hosts"] if h["status"] == "done")
             stopped = bool(summary.get("stopped"))
             prefix = "Paused run" if stopped else "Resumed run"
@@ -331,7 +351,8 @@ def _execute_run(state: RunState) -> None:
                 source_override=lambda: [ComputerRecord(cn=h.split(".")[0], dns_name=h)
                                         for h in host_list],
                 concurrency=int(params.get("concurrency") or policy.read_threads),
-                stop_event=state.stop_event)
+                stop_event=state.stop_event,
+                metrics_sink=state.record_metric)
             done = sum(1 for h in summary["hosts"] if h["status"] == "done")
             stopped = bool(summary.get("stopped"))
             prefix = "Paused scan" if stopped else "Full scan"
@@ -360,7 +381,8 @@ def _execute_run(state: RunState) -> None:
                                         else _build_client(params)),
                 echo=state.push,
                 emit=state.push_event,
-                stop_event=state.stop_event)
+                stop_event=state.stop_event,
+                metrics_sink=state.record_metric)
             done = sum(1 for h in summary["hosts"] if h["status"] == "done")
             stopped = bool(summary.get("stopped"))
             prefix = "Domain sweep paused" if stopped else "Domain sweep"
@@ -604,6 +626,10 @@ def _apply_policy_overrides(policy: Policy, params: dict) -> None:
         policy.use_playbook = bool(params["use_playbook"])
     if params.get("playbook_path"):
         policy.playbook_path = str(params["playbook_path"]).strip()
+    if params.get("gpo_mode") in ("smart", "skip", "full"):
+        policy.gpo_mode = params["gpo_mode"]
+    if "dedup_content" in params:
+        policy.dedup_content = bool(params["dedup_content"])
     if params.get("skip_exts"):
         raw = str(params["skip_exts"]).strip().lower()
         if raw == "none":

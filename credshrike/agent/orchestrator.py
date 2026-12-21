@@ -178,7 +178,9 @@ def _walk_share_files(smb_session, share_name: str, depth: int,
                        stop_event: Optional[threading.Event] = None,
                        seed_seen_dirs=None,
                        seed_frontier=None,
-                       walk_state: Optional[dict] = None) -> tuple[list[dict], int, list[dict]]:
+                       walk_state: Optional[dict] = None,
+                       gpo_mode: str = "smart",
+                       has_netlogon: bool = False) -> tuple[list[dict], int, list[dict]]:
     """Phase 1: walk directory tree using PARALLEL BFS. All directories at the
     same level are listed concurrently.
 
@@ -216,6 +218,12 @@ def _walk_share_files(smb_session, share_name: str, depth: int,
                 continue
             child = f"{res_path}/{name}" if res_path else name
             if entry.get("is_dir") and level < depth:
+                from ..patterns import should_prune_sysvol_dir
+                prune_reason = should_prune_sysvol_dir(
+                    share_name, child, gpo_mode=gpo_mode, has_netlogon=has_netlogon)
+                if prune_reason:
+                    echo(f"  ⋮ prune {child} — {prune_reason}")
+                    continue
                 if child not in seen_dirs:
                     next_level.append((child, level + 1))
             elif not entry.get("is_dir"):
@@ -813,7 +821,8 @@ def merge_findings(all_findings: list[dict]) -> dict:
                 merged["locations"].append(location)
                 if _SEV_ORDER.get(entry["severity"], 0) > _SEV_ORDER.get(merged["severity"], 0):
                     merged["severity"] = entry["severity"]
-                merged["evidence"] = f"{merged['evidence']}; {entry['evidence']}"[:400]
+                ev_parts = [x for x in (merged.get("evidence", ""), entry.get("evidence", "")) if x]
+                merged["evidence"] = "; ".join(ev_parts)[:400]
                 if entry.get("masked"):
                     merged["masked"] = True
                 merged["mask_entities"] = sorted(
@@ -830,7 +839,8 @@ def _sweep_one_host(entry: dict, host: str, run_dir: str, credential: Credential
                     policy: Policy, dc: str, domain_source: str, computers: list,
                     client_factory, echo, read_threads: int = 10,
                     emit=None, state_store=None, focus: str = "",
-                    stop_event: Optional[threading.Event] = None) -> None:
+                    stop_event: Optional[threading.Event] = None,
+                    dedup_cache=None, metrics_sink=None) -> None:
     """Sweep ONE host using PER-SHARE context windows. File reads within each
     share use ThreadPoolExecutor (SMB I/O parallelism). LLM analysis is
     sequential (one share at a time — avoids rate-limit storms) in batch
@@ -858,7 +868,9 @@ def _sweep_one_host(entry: dict, host: str, run_dir: str, credential: Credential
                                    client_factory, echo, emit,
                                    computers=[c.to_dict() for c in computers],
                                    state_store=state_store, focus=focus,
-                                   stop_event=stop_event)
+                                   stop_event=stop_event,
+                                   dedup_cache=dedup_cache,
+                                   metrics_sink=metrics_sink)
             return
 
         all_findings: list[dict] = []
@@ -959,7 +971,8 @@ def _sweep_one_host(entry: dict, host: str, run_dir: str, credential: Credential
 def _sweep_one_host_stream(entry, host, credential, policy, dc, domain_source,
                            dumpable, session, audit, client_factory, echo, emit,
                            computers=None, state_store=None, focus: str = "",
-                           stop_event: Optional[threading.Event] = None):
+                           stop_event: Optional[threading.Event] = None,
+                           dedup_cache=None, metrics_sink=None):
     # ONE surrogate factory per host: shares analyzed concurrently still map
     # the same account to the same name (placeholder namespaces stay per share)
     from ..masking import build_surrogate_factory
@@ -972,6 +985,7 @@ def _sweep_one_host_stream(entry, host, credential, policy, dc, domain_source,
     in_flight = max(1, int(getattr(policy, "max_shares_in_flight", 2)))
     sem = api_semaphore(getattr(policy, "max_concurrent_llm", 2))
     budget_lock = threading.Lock()
+    has_netlogon = any((s.get("name") or "").strip().lower() == "netlogon" for s in dumpable)
     echo(f"[domain] {host}: STREAM analysis — shares pipelined "
          f"(max {in_flight} in flight, {getattr(policy, 'max_concurrent_llm', 4)} "
          f"concurrent LLM requests)")
@@ -981,7 +995,9 @@ def _sweep_one_host_stream(entry, host, credential, policy, dc, domain_source,
     all_skipped: list[dict] = []
     masked_entities: dict[str, int] = {}
     total_dump_stats = {"dirs_walked": 0, "files_seen": 0, "files_dumped": 0,
-                        "bytes_read": 0, "errors": 0}
+                        "bytes_read": 0, "errors": 0,
+                        "matched_ext_files": 0, "dedup_hits": 0, "gpo_skipped": 0}
+    host_ext_counts: dict[str, int] = {}
     results: dict[str, dict] = {}
     all_artifacts: list[dict] = []
     all_known_fps: list[dict] = []
@@ -1018,6 +1034,9 @@ def _sweep_one_host_stream(entry, host, credential, policy, dc, domain_source,
             mask_factory=mask_factory,
             resume=resume_data,
             stop_event=stop_event,
+            has_netlogon=has_netlogon,
+            dedup_cache=dedup_cache,
+            metrics_sink=metrics_sink,
             state_sink=(lambda snap: state_store.save(host, share_name, snap))
             if state_store is not None else None)
         with lock:
@@ -1056,6 +1075,8 @@ def _sweep_one_host_stream(entry, host, credential, policy, dc, domain_source,
             continue
         for key in total_dump_stats:
             total_dump_stats[key] += result.get("stats", {}).get(key, 0)
+        for ext, cnt in (result.get("stats", {}).get("ext_counts") or {}).items():
+            host_ext_counts[ext] = host_ext_counts.get(ext, 0) + cnt
         for entity, count in result.get("masked_entities", {}).items():
             masked_entities[entity] = masked_entities.get(entity, 0) + count
         all_reports.append(f"### {share_name}\n{result.get('report', '')}")
@@ -1064,6 +1085,7 @@ def _sweep_one_host_stream(entry, host, credential, policy, dc, domain_source,
         all_artifacts.extend(result.get("artifacts", []))
         all_known_fps.extend(result.get("known_fps", []))
 
+    total_dump_stats["ext_counts"] = host_ext_counts
     _finish_host_report(entry, host, session, audit, policy,
                         all_findings=all_findings, all_reports=all_reports,
                         all_skipped=all_skipped, masked_entities=masked_entities,
@@ -1135,7 +1157,8 @@ def _sweep_host_with_retry(entry, host, run_dir, credential, policy, dc,
                            domain_source, computers, client_factory, echo,
                            read_threads=10, emit=None, state_store=None,
                            focus: str = "",
-                           stop_event: Optional[threading.Event] = None):
+                           stop_event: Optional[threading.Event] = None,
+                           dedup_cache=None, metrics_sink=None):
     """Sweep one host with transient-error retry. Fills entry fields on
     success; records errors."""
     echo(f"[domain] {host}: START sweep")
@@ -1155,7 +1178,8 @@ def _sweep_host_with_retry(entry, host, run_dir, credential, policy, dc,
                             domain_source, computers, client_factory, echo,
                             read_threads=read_threads, emit=emit,
                             state_store=state_store, focus=focus,
-                            stop_event=stop_event)
+                            stop_event=stop_event, dedup_cache=dedup_cache,
+                            metrics_sink=metrics_sink)
             return
         except Exception as exc:  # noqa: BLE001
             message = str(exc).lower()
@@ -1281,7 +1305,8 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
                      resume_dir: Optional[str] = None,
                      focus: str = "",
                      stop_event: Optional[threading.Event] = None,
-                     inherit_manifest: bool = False) -> dict:
+                     inherit_manifest: bool = False,
+                     metrics_sink: Optional[Callable[[str, str], None]] = None) -> dict:
     """Sweep a domain. Hosts are SEQUENTIAL (one at a time — LLM analysis is
     the bottleneck, not host discovery). Within each share, files are read
     in PARALLEL via ThreadPoolExecutor (SMB I/O parallelism). The
@@ -1427,6 +1452,27 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
                     r["bytes_read"] += deficit
                     break
 
+    # Shared SHA-256 content dedup cache across the entire domain sweep (default 1 GiB cap)
+    from .stream_analysis import ContentDedupCache
+    dedup_cache = (
+        ContentDedupCache(max_bytes=int(getattr(policy, "dedup_max_bytes", 1024 * 1024 * 1024)))
+        if getattr(policy, "dedup_content", True) else None
+    )
+
+    # Parallel TCP-445 reachability precheck across all pending hosts
+    pending_hosts = [
+        hosts[i] for i in range(len(hosts))
+        if results[i].get("status") != "done"
+    ]
+    reach_map: dict[str, bool] = {}
+    if len(pending_hosts) > 1 and not (stop_event is not None and stop_event.is_set()):
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(20, len(pending_hosts))) as pre_pool:
+            reach_results = list(pre_pool.map(reachable_check, pending_hosts))
+        reach_map = dict(zip(pending_hosts, reach_results))
+        up_count = sum(1 for ok in reach_map.values() if ok)
+        echo(f"[domain] parallel SMB 445 precheck: {up_count}/{len(pending_hosts)} host(s) reachable")
+
     stopped = False
     for index, host in enumerate(hosts, 1):
         if stop_event is not None and stop_event.is_set():
@@ -1459,7 +1505,8 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
             echo(f"[domain] {host}: SKIPPED — global budget exhausted: "
                  f"{'; '.join(blown)}")
             continue
-        if not reachable_check(host):
+        is_up = reach_map[host] if host in reach_map else reachable_check(host)
+        if not is_up:
             entry["status"] = "unreachable"
             _update_manifest_host(manifest, entry, started,
                                   total_bytes=total_bytes, total_calls=total_calls)
@@ -1472,7 +1519,8 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
                                domain_source, computers, client_factory, echo,
                                read_threads=concurrency, emit=emit,
                                state_store=state_store, focus=focus,
-                               stop_event=stop_event)
+                               stop_event=stop_event, dedup_cache=dedup_cache,
+                               metrics_sink=metrics_sink)
         _update_manifest_host(manifest, entry, started,
                               total_bytes=sum(r["bytes_read"] for r in results),
                               total_calls=sum(r["tool_calls"] for r in results))
@@ -1481,6 +1529,26 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
             echo(f"[domain] paused cleanly after {host} — resume anytime from {run_dir}")
             break
 
+    # Aggregate domain-wide matched-extension counts & SHA-256 dedup stats
+    domain_ext_counts: dict[str, int] = {}
+    domain_matched = 0
+    domain_dedup = 0
+    domain_gpo_skipped = 0
+    for r in results:
+        ds = r.get("dump_stats") or {}
+        domain_matched += int(ds.get("matched_ext_files") or 0)
+        domain_dedup += int(ds.get("dedup_hits") or 0)
+        domain_gpo_skipped += int(ds.get("gpo_skipped") or 0)
+        for ext, cnt in (ds.get("ext_counts") or {}).items():
+            domain_ext_counts[ext] = domain_ext_counts.get(ext, 0) + int(cnt)
+    scan_metrics = {
+        "matched_ext_files": domain_matched,
+        "ext_counts": domain_ext_counts,
+        "dedup_hits": domain_dedup,
+        "gpo_skipped": domain_gpo_skipped,
+        "dedup_cache": dedup_cache.stats() if dedup_cache is not None else None,
+    }
+
     all_results = results + excluded_entries
     merged = merge_findings([f for r in results for f in r["findings"]])
     context = {"principal": credential.redacted()["principal"],
@@ -1488,11 +1556,13 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
                "scope": [r["host"] for r in results],
                "model": policy.model,
                "endpoint": policy.api_base_url or "api.anthropic.com",
-               "collection": _collection_label(policy, None)}
+               "collection": _collection_label(policy, None),
+               "gpo_mode": getattr(policy, "gpo_mode", "smart")}
     index_path = os.path.join(run_dir, "index.html")
     from ..report import write_domain_index
     write_domain_index(index_path, context=context, hosts=all_results,
-                       merged=merged, computers=[c.to_dict() for c in computers])
+                       merged=merged, computers=[c.to_dict() for c in computers],
+                       scan_metrics=scan_metrics)
 
     if stopped:
         manifest.mark_paused()
@@ -1504,6 +1574,8 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
     label = "sweep paused" if stopped else "sweep complete"
     echo(f"[domain] {label}: {done}/{len(results)} hosts done"
          + (f" ({len(excluded_entries)} skipped/excluded)" if excluded_entries else "")
+         + f", {domain_matched} matched-ext file(s)"
+         + (f", {domain_dedup} SHA-256 dedup hit(s)" if domain_dedup else "")
          + f", {n_creds} unique credential(s), {elapsed}s — index: {index_path}")
     from ..smb_session import active_inventory_cache
     cache = active_inventory_cache()
@@ -1514,7 +1586,8 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
              f"from {cache_stats['db_path']}")
     return {"hosts": all_results, "merged": merged, "index_html": index_path,
             "run_dir": run_dir, "computers": [c.to_dict() for c in computers],
-            "resumed": resumed, "stopped": stopped, "cache": cache_stats}
+            "resumed": resumed, "stopped": stopped, "cache": cache_stats,
+            "scan_metrics": scan_metrics}
 
 
 def _update_manifest_host(manifest, entry: dict, started: float,

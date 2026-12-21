@@ -270,3 +270,71 @@ def triage(path: str, *, scan_documents: bool = True,
         if word in name:
             return {"kind": "green", "reason": f"name wide-net match ('{word}')"}
     return {"kind": None}
+
+
+# =========================================================================== #
+# SYSVOL / Group Policy (GPO) smart directory pruning & file filtering
+# =========================================================================== #
+_GPO_GUID_RE = re.compile(
+    r"/policies/\{[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}(?:/|$)",
+    re.IGNORECASE,
+)
+_SYSVOL_PRUNE_DIRS = frozenset({
+    "policydefinitions", "dfsrprivate", "staging", "staging areas", "adm",
+})
+_GPP_CRED_XMLS = frozenset({
+    "groups.xml", "services.xml", "scheduledtasks.xml",
+    "datasources.xml", "drives.xml", "printers.xml",
+})
+_GPO_SCRIPT_EXTS = frozenset({
+    ".ps1", ".psd1", ".psm1", ".bat", ".cmd", ".vbs", ".vbe", ".js", ".py", ".sh",
+})
+
+
+def should_prune_sysvol_dir(share_name: str, dir_path: str, *,
+                            gpo_mode: str = "smart",
+                            has_netlogon: bool = False) -> str | None:
+    """Return a skip reason if a directory inside SYSVOL should be pruned
+    before calling list_dir, or None to walk into it."""
+    mode = (gpo_mode or "smart").strip().lower()
+    if mode == "full" or (share_name or "").strip().lower() != "sysvol":
+        return None
+    posix = "/" + (dir_path or "").replace("\\", "/").strip("/").lower()
+    parts = [p for p in posix.split("/") if p]
+    if not parts:
+        return None
+    leaf = parts[-1]
+    if leaf in _SYSVOL_PRUNE_DIRS:
+        return f"SYSVOL template/system folder ({leaf})"
+    # NETLOGON is literally an alias for SYSVOL\<domain>\scripts — avoid scanning twice
+    if has_netlogon and len(parts) == 2 and parts[1] == "scripts":
+        return "SYSVOL scripts (already covered by NETLOGON share)"
+    if mode == "skip":
+        if leaf == "policies" or _GPO_GUID_RE.search(posix):
+            return "Group Policy folder skipped (gpo_mode=skip)"
+    return None
+
+
+def sysvol_gpo_file_skip_reason(share_name: str, file_path: str, *,
+                                gpo_mode: str = "smart") -> str | None:
+    """For a file inside SYSVOL, return a skip reason when gpo_mode filters it
+    out, or None to let normal triage/analysis handle it."""
+    mode = (gpo_mode or "smart").strip().lower()
+    if mode == "full" or (share_name or "").strip().lower() != "sysvol":
+        return None
+    posix = "/" + (file_path or "").replace("\\", "/").strip("/").lower()
+    parts = [p for p in posix.split("/") if p]
+    if any(p in _SYSVOL_PRUNE_DIRS for p in parts[:-1]):
+        return "SYSVOL template/system boilerplate"
+    if _GPO_GUID_RE.search(posix):
+        if mode == "skip":
+            return "Group Policy file skipped (gpo_mode=skip)"
+        # smart mode: keep high-value GPP XMLs and GPO Scripts; skip boilerplate
+        name = parts[-1] if parts else ""
+        ext = ("." + name.rsplit(".", 1)[-1]) if "." in name else ""
+        if name in _GPP_CRED_XMLS:
+            return None
+        if "/scripts/" in posix and ext in _GPO_SCRIPT_EXTS:
+            return None
+        return "GPO boilerplate skipped (gpo_mode=smart)"
+    return None

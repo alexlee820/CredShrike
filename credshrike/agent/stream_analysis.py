@@ -17,10 +17,12 @@ End of stream: walk sentinel → drain → (verify) → REDUCE → finalize.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
 import time
+from collections import OrderedDict
 from queue import Empty, Queue
 from typing import Callable, Optional
 
@@ -276,6 +278,74 @@ def _drain(q: Queue, limit: int, wait_s: float, done: threading.Event,
     return batch
 
 
+class ContentDedupCache:
+    """Thread-safe cross-share / cross-host SHA-256 verdict cache bounded by
+    an explicit RAM ceiling (default 1 GiB).
+
+    Stores ONLY sha256 -> {verdict, origin, findings}, never raw file bytes,
+    so duplicate files (e.g. identical templates or scripts copied across
+    hosts) skip redundant LLM calls while still reflecting transparently in
+    the File Checklist and cloning FOUND findings to every host location."""
+
+    def __init__(self, max_bytes: int = 1024 * 1024 * 1024):
+        self.max_bytes = max(1024 * 64, int(max_bytes or 1024 * 1024 * 1024))
+        self._lock = threading.Lock()
+        self._store: OrderedDict[str, dict] = OrderedDict()
+        self._used_bytes = 0
+        self.hits = 0
+
+    @staticmethod
+    def _estimate_bytes(digest: str, entry: dict) -> int:
+        size = len(digest) + len(entry.get("origin", "")) + 128
+        for f in entry.get("findings") or ():
+            size += len(json.dumps(f, ensure_ascii=False))
+        return size
+
+    def get(self, digest: str) -> Optional[dict]:
+        with self._lock:
+            entry = self._store.get(digest)
+            if entry is None:
+                return None
+            self._store.move_to_end(digest)
+            self.hits += 1
+            return {
+                "verdict": entry["verdict"],
+                "origin": entry["origin"],
+                "findings": [dict(f) for f in entry.get("findings") or ()],
+            }
+
+    def put(self, digest: str, verdict: str, origin: str,
+            findings: Optional[list[dict]] = None) -> None:
+        if verdict not in ("CLEAN", "FOUND") or not digest:
+            return
+        entry = {
+            "verdict": verdict,
+            "origin": origin,
+            "findings": [dict(f) for f in (findings or ())],
+        }
+        est = self._estimate_bytes(digest, entry)
+        entry["_bytes"] = est
+        with self._lock:
+            old = self._store.pop(digest, None)
+            if old is not None:
+                self._used_bytes -= old.get("_bytes", 0)
+            while self._store and (self._used_bytes + est) > self.max_bytes:
+                _, evicted = self._store.popitem(last=False)
+                self._used_bytes -= evicted.get("_bytes", 0)
+            if est <= self.max_bytes:
+                self._store[digest] = entry
+                self._used_bytes += est
+
+    def stats(self) -> dict:
+        with self._lock:
+            return {
+                "entries": len(self._store),
+                "hits": self.hits,
+                "used_bytes": self._used_bytes,
+                "max_bytes": self.max_bytes,
+            }
+
+
 def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
                             session, host: str, share_name: str,
                             client_factory, echo, emit: Optional[Callable] = None,
@@ -288,7 +358,10 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
                             mask_factory=None,
                             resume: Optional[dict] = None,
                             stop_event: Optional[threading.Event] = None,
-                            state_sink: Optional[Callable] = None) -> dict:
+                            state_sink: Optional[Callable] = None,
+                            has_netlogon: bool = False,
+                            dedup_cache: Optional[ContentDedupCache] = None,
+                            metrics_sink: Optional[Callable[[str, str], None]] = None) -> dict:
     """Same result contract as _analyze_share_batches:
     {"report", "findings", "memory", "masked", "masked_entities", "stats",
      "artifacts" (use_triage only)}.
@@ -329,6 +402,23 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
     artifacts_found: list[dict] = []     # triage layer 2/4 (never read)
     triage_none: list[str] = []         # no rule matched -> skipped, not read
     known_fps: list[dict] = []          # discarded by the known-FP name rules
+    gpo_skipped: list[tuple[str, str]] = []  # SYSVOL GPO boilerplate skipped
+    ext_counts: dict[str, int] = {}     # matched extension breakdown
+    matched_ext_files = 0
+    dedup_hits = 0
+    gpo_mode = str(getattr(policy, "gpo_mode", "smart") or "smart").lower()
+
+    def _note_matched(path: str) -> None:
+        nonlocal matched_ext_files
+        matched_ext_files += 1
+        name = (path or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+        ext = ("." + name.rsplit(".", 1)[-1]) if "." in name else "(no ext)"
+        ext_counts[ext] = ext_counts.get(ext, 0) + 1
+        if metrics_sink is not None:
+            try:
+                metrics_sink("matched", ext)
+            except Exception:  # noqa: BLE001
+                pass
 
     if resume_ledger:
         ledger.verdicts.update({kk: dict(v)
@@ -431,7 +521,13 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
         prior = ledger.verdicts.get(_norm(f["path"]))
         if prior and prior.get("verdict") not in (None, "UNRESOLVED"):
             return          # analyzed before the interruption — keep its verdict
+        from ..patterns import sysvol_gpo_file_skip_reason
+        gpo_reason = sysvol_gpo_file_skip_reason(share_name, f["path"], gpo_mode=gpo_mode)
+        if gpo_reason:
+            gpo_skipped.append((f["path"], gpo_reason))
+            return
         if not use_triage:
+            _note_matched(f["path"])
             _enqueue_file(f)
             return
         from ..patterns import triage as snaffler_triage
@@ -443,8 +539,10 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
         )
         kind = verdict["kind"]
         if kind == "relay" or (kind == "artifact" and verdict.get("read")):
+            _note_matched(f["path"])
             _enqueue_file(f)             # relay content -> LLM
         elif kind in ("artifact", "green"):
+            _note_matched(f["path"])
             artifacts_found.append(
                 {"path": f["path"], "size": f.get("size", 0),
                  "tier": verdict.get("tier", "green"),
@@ -480,7 +578,9 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
                     stop_event=stop_event,
                     seed_seen_dirs=walk_resume.get("seen_dirs") or None,
                     seed_frontier=walk_resume.get("frontier") if walk_resume.get("seen_dirs") else None,
-                    walk_state=walk_state)
+                    walk_state=walk_state,
+                    gpo_mode=gpo_mode,
+                    has_netlogon=has_netlogon)
                 walk_result.update(files=list(seeded_files) + files, dirs=dirs, skipped=skipped)
             except Exception as exc:  # noqa: BLE001 — surfaced via result
                 walk_result.update(error=str(exc), files=list(seeded_files), dirs=0, skipped=[])
@@ -585,6 +685,36 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
                     with budget_lock:
                         session.budget.bytes_read += len(data)
                     ledger.bytes_read += len(data)
+                # SHA-256 content dedup: reuse prior verdict/findings for identical
+                # file content across shares/hosts without re-calling the LLM
+                sha256_hex = ""
+                if dedup_cache is not None and data:
+                    sha256_hex = hashlib.sha256(data).hexdigest()
+                    cached_v = dedup_cache.get(sha256_hex)
+                    if cached_v is not None:
+                        dedup_hits += 1
+                        if metrics_sink is not None:
+                            try:
+                                metrics_sink("dedup", ext)
+                            except Exception:  # noqa: BLE001
+                                pass
+                        origin = cached_v["origin"]
+                        ledger.record(path, cached_v["verdict"],
+                                      f"dedup: identical content to {origin}")
+                        if cached_v["verdict"] == "FOUND":
+                            for cf in cached_v.get("findings") or ():
+                                cloned = dict(cf)
+                                cloned["host"] = host
+                                cloned["share"] = share_name
+                                cloned["path"] = path
+                                note = cloned.get("note") or ""
+                                cloned["note"] = (
+                                    f"{note} [dedup: identical content to {origin}]".strip()
+                                )
+                                prior_restored_findings.append(cloned)
+                        with pending_lock:
+                            pending_map.pop(_norm(path), None)
+                        continue
                 masked = content
                 if masker is not None:
                     masked, _hits = masker.mask_text(content)
@@ -592,7 +722,8 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
                 ledger.record_tokens(masked, masker, path)
                 entries.append({"path": path, "masked": masked,
                                 "size": f.get("size", len(data)),
-                                "head_truncated": head_trunc})
+                                "head_truncated": head_trunc,
+                                "sha256": sha256_hex})
             if not entries or _stopped():
                 continue
             total_seen += len(entries)
@@ -645,6 +776,25 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
             for finding in findings:
                 finding.setdefault("path", entries[0]["path"])
                 ledger.findings.append(finding)
+            # Populate SHA-256 dedup cache with newly judged files
+            if dedup_cache is not None:
+                batch_restored = [dict(f) for f in findings]
+                if masker is not None:
+                    restore_findings(batch_restored, masker, restore_values=policy.mask_restore)
+                by_path: dict[str, list[dict]] = {}
+                for rf in batch_restored:
+                    by_path.setdefault(_norm(rf.get("path", "")), []).append(rf)
+                for e in entries:
+                    h = e.get("sha256")
+                    if not h:
+                        continue
+                    np = _norm(e["path"])
+                    v = verdicts.get(np)
+                    if v in ("CLEAN", "FOUND"):
+                        dedup_cache.put(
+                            h, v, f"{host}/{share_name}/{e['path']}",
+                            findings=by_path.get(np, []) if v == "FOUND" else [],
+                        )
             say("ai", f"[ai] {share_name}: {len(verdicts)}/{len(entries)} "
                       f"verdict(s), {len(findings)} finding(s) "
                       f"(total {total_seen} files)")
@@ -707,6 +857,8 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
         ledger.note_file(f["path"])
 
     # triage layers 2/4: artifacts get code-generated verdicts (never read)
+    for path, g_reason in gpo_skipped:
+        ledger.record(path, "SKIPPED", g_reason)
     for path in triage_none:
         ledger.record(path, "SKIPPED", "no snaffler rule matched (not read)")
     for fp in known_fps:
@@ -749,21 +901,31 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
         except Exception:  # noqa: BLE001 — ledger already marks UNRESOLVED
             say("ai", f"  ! corrective round failed — files stay UNRESOLVED")
 
-    # ---- reduce ---------------------------------------------------------- #
-    say("ai", f"[ai] {share_name}: reduce — writing share report")
-    reduce_prompt = (_REDUCE_PROMPT.format(share=share_name, host=host)
-                     + "\nLedger:\n" + ledger.checklist_md(
-                         [f["path"] for f in walk_files])
-                     + "\n\nEntity index:\n" + ledger.digest()
-                     + "\n\nFindings so far (JSON):\n"
-                     + json.dumps(ledger.findings, ensure_ascii=False)[:8000])
-    try:
-        reduce_text = llm_request(client_factory(), policy,
-                                  [{"role": "user", "content": reduce_prompt}],
-                                  lambda l: say("ai", l), sem,
-                                  system_text=stream_system)
-    except Exception as exc:  # noqa: BLE001
-        reduce_text = f"(reduce failed: {exc} — see ledger above)"
+    # ---- reduce (stream mode optimization: skip REDUCE on provably clean shares)
+    has_any_hit = bool(
+        ledger.findings or prior_restored_findings or artifacts_found or ledger.unresolved()
+    )
+    if has_any_hit:
+        say("ai", f"[ai] {share_name}: reduce — writing share report")
+        reduce_prompt = (_REDUCE_PROMPT.format(share=share_name, host=host)
+                         + "\nLedger:\n" + ledger.checklist_md(
+                             [f["path"] for f in walk_files])
+                         + "\n\nEntity index:\n" + ledger.digest()
+                         + "\n\nFindings so far (JSON):\n"
+                         + json.dumps(_snapshot_restored_findings(), ensure_ascii=False)[:8000])
+        try:
+            reduce_text = llm_request(client_factory(), policy,
+                                      [{"role": "user", "content": reduce_prompt}],
+                                      lambda l: say("ai", l), sem,
+                                      system_text=stream_system)
+        except Exception as exc:  # noqa: BLE001
+            reduce_text = f"(reduce failed: {exc} — see ledger above)"
+    else:
+        reduce_text = (
+            f"No credentials or sensitive items detected across "
+            f"{len(ledger.verdicts)} accounted file(s)"
+            + (f" ({dedup_hits} matched via SHA-256 dedup)." if dedup_hits else ".")
+        )
 
     report = (f"#### File checklist (code-verified, {len(ledger.verdicts)} "
               f"+ {len(ledger.unreadable)} unreadable + "
@@ -782,22 +944,24 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
         f.setdefault("severity", "low")
         f.setdefault("category", "other")
 
-    summary = ""
-    try:
-        summary = _generate_share_summary(client_factory(), policy, share_name,
-                                          report, echo)
-    except Exception:  # noqa: BLE001 — memory is best-effort
-        summary = ledger.digest()
+    # Stream mode shares run concurrently without a cross-share memory chain,
+    # so we skip the extra _generate_share_summary LLM call and use ledger.digest().
+    summary = ledger.digest()
 
     stats = {"dirs_walked": walk_result.get("dirs", 0),
              "files_seen": len(walk_files) + len(ledger.skipped_ext),
              "files_dumped": len(ledger.verdicts),
              "files_artifacts": len(artifacts_found),
+             "matched_ext_files": matched_ext_files,
+             "ext_counts": dict(ext_counts),
+             "dedup_hits": dedup_hits,
+             "gpo_skipped": len(gpo_skipped),
              "bytes_read": ledger.bytes_read, "errors": len(ledger.unreadable),
              "files_skipped_ext": len(ledger.skipped_ext)}
     say("system", f"[share] {host}/{share_name}: stream analysis done — "
                   f"{stats['files_dumped']} files "
-                  f"({len(artifacts_found)} artifact(s) reported unread), "
+                  f"({matched_ext_files} matched ext, {dedup_hits} dedup hit(s), "
+                  f"{len(artifacts_found)} artifact(s) unread), "
                   f"{len(findings)} finding(s)")
     return {"report": report, "findings": findings, "memory": summary,
             "masked": sum(masker.summary().values()) if masker else 0,

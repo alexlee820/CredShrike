@@ -171,8 +171,8 @@ class AgentSession:
                     reader = create_smb_session(self.credential, host, timeout=30)
                     reader.connect()
                     pool.put(reader)
-                except Exception:  # noqa: BLE001 — mock env, fall back below
-                    pass
+                except Exception:  # noqa: BLE001 — mock env or host rejects extra conns
+                    break
             if pool.qsize() == 0:
                 pool.put(self.smb(host))  # fall back to shared connection
             self._read_pools[host] = pool

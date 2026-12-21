@@ -111,6 +111,10 @@ def _load_policy(args) -> Policy:
         policy.playbook_path = args.playbook
     if getattr(args, "use_playbook", None) is not None:
         policy.use_playbook = bool(args.use_playbook)
+    if getattr(args, "gpo_mode", None):
+        policy.gpo_mode = args.gpo_mode
+    if getattr(args, "dedup_content", None) is not None:
+        policy.dedup_content = bool(args.dedup_content)
     if getattr(args, "skip_exts", None) is not None:
         raw = args.skip_exts.strip().lower()
         if raw == "none" or raw == "":
@@ -721,6 +725,13 @@ def register(subparsers) -> None:
     p.add_argument("--no-playbook", dest="use_playbook", action="store_false",
                    default=None,
                    help="disable injecting the distilled experience playbook")
+    p.add_argument("--gpo-mode", choices=["smart", "skip", "full"], default=None,
+                   help="SYSVOL Group Policy handling: smart (default — prune "
+                        "PolicyDefinitions/DfsrPrivate/NETLOGON dup, keep GPO "
+                        "Scripts + GPP XMLs), skip (skip all GPO folders), full")
+    p.add_argument("--no-dedup", dest="dedup_content", action="store_false",
+                   default=None,
+                   help="disable cross-file SHA-256 content deduplication")
     p.add_argument("--context-limit", type=int, default=None,
                    help="your model's context window in tokens (e.g. 128000 for "
                         "GLM). When the conversation passes 75%% of it, old tool "

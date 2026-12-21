@@ -449,9 +449,12 @@ def build_report_html(*, context: dict, findings: list[dict], scan_results: list
 <div class="tab-panel" id="smb">
   {"<h2>Code-side dump (full-domain) — EVERY file, read before the AI started</h2>"
    f"<p style='font-size:13px'>files seen <b>{dump_stats.get('files_seen', 0)}</b> · "
+   f"matched ext <b>{dump_stats.get('matched_ext_files', 0)}</b> · "
    f"files read <b>{dump_stats.get('files_dumped', 0)}</b> · "
    f"dirs walked <b>{dump_stats.get('dirs_walked', 0)}</b> · "
    f"<b>{dump_stats.get('bytes_read', 0) // 1024} KiB</b> embedded in the analysis goal"
+   f"{' · SHA-256 dedup: <b>' + str(dump_stats.get('dedup_hits', 0)) + '</b>' if dump_stats.get('dedup_hits') else ''}"
+   f"{' · GPO skipped: ' + str(dump_stats.get('gpo_skipped', 0)) if dump_stats.get('gpo_skipped') else ''}"
    f"{' · errors: ' + str(dump_stats.get('errors', 0)) if dump_stats.get('errors') else ''}"
    f"{' · skipped (ext): ' + str(dump_stats.get('files_skipped_ext', 0)) if dump_stats.get('files_skipped_ext') else ''}"
    "</p>" if dump_stats else ""}
@@ -535,7 +538,8 @@ def write_report(path: str, **kwargs) -> str:
 
 
 def build_domain_index_html(*, context: dict, hosts: list, merged: dict,
-                            computers: list) -> str:
+                            computers: list,
+                            scan_metrics: Optional[dict] = None) -> str:
     ts = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
     _SEV_RANK_IDX = {"high": 0, "medium": 1, "low": 2}
 
@@ -547,7 +551,25 @@ def build_domain_index_html(*, context: dict, hosts: list, merged: dict,
         return sorted(items, key=lambda f: (_SEV_RANK_IDX.get(f.get("severity", "low"), 3),
                                             f.get("category", "")))
     status_colors = {"done": "#43d17c", "unreachable": "#7d8a99",
-                     "error": "#ff6b6b", "skipped-budget": "#ffb84d"}
+                     "error": "#ff6b6b", "skipped-budget": "#ffb84d",
+                     "skipped-dc": "#ffb84d", "excluded": "#7d8a99",
+                     "paused": "#ffb84d"}
+    metrics = scan_metrics or {}
+    matched_total = int(metrics.get("matched_ext_files") or 0)
+    dedup_total = int(metrics.get("dedup_hits") or 0)
+    ext_counts = metrics.get("ext_counts") or {}
+    top_exts = sorted(ext_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:24]
+    ext_pills_html = ""
+    if top_exts:
+        pills = "".join(
+            f"<span class='pg' style='margin:2px 4px 2px 0;font-size:11px;padding:2px 8px'>"
+            f"{_esc(ext)}: <b>{cnt}</b></span>"
+            for ext, cnt in top_exts
+        )
+        ext_pills_html = (
+            f"<h2>Matched extension files across domain ({matched_total})</h2>"
+            f"<div style='display:flex;flex-wrap:wrap;gap:4px;margin-bottom:8px'>{pills}</div>"
+        )
 
     host_options = "".join(f'<option value="{_esc(h["host"])}">{_esc(h["host"])}</option>'
                            for h in hosts)
@@ -661,7 +683,11 @@ def build_domain_index_html(*, context: dict, hosts: list, merged: dict,
   <span>generated <b>{ts}</b></span>
   <span>computers in domain <b>{len(computers)}</b></span>
   <span>hosts swept <b>{done}/{len(hosts)}</b></span>
+  {f'<span>matched ext files <b>{matched_total}</b></span>' if matched_total else ''}
+  {f'<span>SHA-256 dedup skipped <b>{dedup_total}</b></span>' if dedup_total else ''}
 </div>
+
+{ext_pills_html}
 
 <h2>Coverage matrix</h2>
 <table><tr><th>host</th><th>status</th><th>shares</th><th>tool calls</th><th>read</th>

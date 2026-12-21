@@ -55,6 +55,13 @@ DEFAULT_POLICY_DICT: dict[str, Any] = {
     # --- distilled experience playbook (credshrike/experience.py) ----------
     "use_playbook": True,
     "playbook_path": "",                # empty = default ~/.credshrike/playbook.yaml
+    # --- speed optimizations: SYSVOL GPO filtering & SHA-256 content dedup -
+    # gpo_mode: smart (prune PolicyDefinitions/DfsrPrivate/Adm + NETLOGON
+    #   dup; inside GPO {GUID} keep Scripts & GPP XMLs, skip boilerplate),
+    #   skip (skip all SYSVOL GPO folders), full (scan everything in SYSVOL)
+    "gpo_mode": "smart",
+    "dedup_content": True,              # SHA-256 cross-share/host dedup
+    "dedup_max_bytes": 1024 * 1024 * 1024,  # 1 GiB memory ceiling for dedup cache
     # LLM wire protocol: anthropic (Messages API, default) or openai
     # (chat.completions — Ollama/vLLM/LM Studio/OpenRouter/OpenAI; base_url
     # should include /v1). CLI: --api-protocol
@@ -214,6 +221,9 @@ class Policy:
     doc_max_file_bytes: int = DEFAULT_POLICY_DICT["doc_max_file_bytes"]
     use_playbook: bool = DEFAULT_POLICY_DICT["use_playbook"]
     playbook_path: str = DEFAULT_POLICY_DICT["playbook_path"]
+    gpo_mode: str = DEFAULT_POLICY_DICT["gpo_mode"]
+    dedup_content: bool = DEFAULT_POLICY_DICT["dedup_content"]
+    dedup_max_bytes: int = DEFAULT_POLICY_DICT["dedup_max_bytes"]
     model: str = DEFAULT_POLICY_DICT["model"]
     max_tokens: int = DEFAULT_POLICY_DICT["max_tokens"]
     read_gate: str = DEFAULT_POLICY_DICT["read_gate"]          # none | ai | size
