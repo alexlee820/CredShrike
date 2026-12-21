@@ -314,6 +314,8 @@ def test_webapp_experience_and_new_ui_controls(tmp_path, monkeypatch):
         html = client.get("/").get_data(as_text=True)
         for cid in ("excludeHosts", "skipDc", "skipDcBtn", "scanDocuments", "usePlaybook", "docMaxMb"):
             assert f'id="{cid}"' in html, cid
+        skip_dc_line = next(l for l in html.splitlines() if 'id="skipDc"' in l)
+        assert "checked" in skip_dc_line
 
         r_fb = client.post("/api/experience/feedback", json={
             "verdict": "fp", "path": "docs/readme.env",

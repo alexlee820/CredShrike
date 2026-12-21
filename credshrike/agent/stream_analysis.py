@@ -233,19 +233,38 @@ def llm_request(client, policy: Policy, messages: list[dict], echo,
 # --------------------------------------------------------------------------- #
 # the share pipeline
 # --------------------------------------------------------------------------- #
-def _drain(q: Queue, limit: int, wait_s: float, done: threading.Event) -> list:
+def _drain(q: Queue, limit: int, wait_s: float, done: threading.Event,
+           stop_event: Optional[threading.Event] = None) -> list:
     """Collect up to ``limit`` paths, waiting at most ``wait_s`` for the
-    first. The walk's None sentinel sets ``done`` (never re-queued)."""
+    first while polling ``stop_event`` every 0.15s for responsive cancellation.
+    The walk's None sentinel sets ``done`` (never re-queued)."""
     batch: list = []
-    try:
-        first = q.get(timeout=wait_s)
-    except Empty:
+    deadline = time.monotonic() + wait_s
+    first = None
+    got_first = False
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            return batch
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return batch
+        try:
+            first = q.get(timeout=min(0.15, rem))
+            got_first = True
+            break
+        except Empty:
+            if done.is_set():
+                return batch
+            continue
+    if not got_first:
         return batch
     if first is None:
         done.set()
         return batch
     batch.append(first)
     while len(batch) < limit:
+        if stop_event is not None and stop_event.is_set():
+            break
         try:
             item = q.get_nowait()
         except Empty:
@@ -268,20 +287,22 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
                             focus: str = "",
                             mask_factory=None,
                             resume: Optional[dict] = None,
+                            stop_event: Optional[threading.Event] = None,
                             state_sink: Optional[Callable] = None) -> dict:
     """Same result contract as _analyze_share_batches:
     {"report", "findings", "memory", "masked", "masked_entities", "stats",
      "artifacts" (use_triage only)}.
 
-    use_triage=True = the snaffler preset: the 4-layer Snaffler triage runs
-    in the walker (discard at walk time; artifacts reported WITHOUT reading;
-    relay files streamed to the LLM). Detection is 100% LLM — the only
-    regexes involved are PasteGuard masking. use_triage=False = full mode:
-    every non-skip-ext file is streamed to the LLM."""
+    Supports graceful pause via ``stop_event`` and zero-wait exact resume via
+    ``resume`` (persisting both AI ledger verdicts/findings and folder BFS
+    frontier + pending_files queue)."""
     from ..masking import Masker, restore_findings
     from ..smb_session import create_smb_session
     from .orchestrator import (_OFFICE_EXTRACTABLE, _extract_office_text,
                                _generate_share_summary, _walk_share_files)
+
+    def _stopped() -> bool:
+        return stop_event is not None and stop_event.is_set()
 
     if use_triage is None:      # not passed -> follow the policy
         use_triage = bool(getattr(policy, "analysis_triage", False))
@@ -293,41 +314,104 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
     per_file = policy.dump_per_file_bytes
     masker = Masker.from_policy(policy, shared_factory=mask_factory)
     ledger = ShareLedger(share_name)
+
+    # Support both legacy resume={verdicts:...} and full checkpoint={ledger:{...}, walk:{...}}
+    resume_ledger = None
+    walk_resume: dict = {}
     if resume:
-        # continue an interrupted share: restore coverage state (NOT the
-        # token maps or findings — masker namespaces are per-context and
-        # persisted findings are merged by the orchestrator instead)
-        ledger.verdicts.update({k: dict(v)
-                                for k, v in (resume.get("verdicts") or {}).items()})
-        ledger.unreadable.update(resume.get("unreadable") or {})
-        ledger.budget_skipped.extend(resume.get("budget_skipped") or [])
+        if "ledger" in resume or "walk" in resume:
+            resume_ledger = resume.get("ledger") or {}
+            walk_resume = resume.get("walk") or {}
+        else:
+            resume_ledger = resume
+
+    prior_restored_findings: list[dict] = []
+    artifacts_found: list[dict] = []     # triage layer 2/4 (never read)
+    triage_none: list[str] = []         # no rule matched -> skipped, not read
+    known_fps: list[dict] = []          # discarded by the known-FP name rules
+
+    if resume_ledger:
+        ledger.verdicts.update({kk: dict(v)
+                                for kk, v in (resume_ledger.get("verdicts") or {}).items()})
+        ledger.unreadable.update(resume_ledger.get("unreadable") or {})
+        ledger.budget_skipped.extend(resume_ledger.get("budget_skipped") or [])
+        ledger.bytes_read = int(resume_ledger.get("bytes_read") or 0)
+        prior_restored_findings = [dict(f) for f in (resume_ledger.get("findings") or [])]
+        artifacts_found.extend(dict(a) for a in (resume_ledger.get("artifacts") or []))
+        known_fps.extend(dict(fp) for fp in (resume_ledger.get("known_fps") or []))
 
     def say(channel, line):
         emit(channel, line, share_name)
 
-    def _checkpoint():
-        """Persist the in-progress ledger after each LLM batch so an
-        interrupted share resumes file-level (never kills analysis)."""
+    # Shared state for zero-wait checkpointing of both walker frontier & pending queue
+    pending_lock = threading.Lock()
+    pending_map: dict[str, dict] = {}
+    walk_state: dict = {
+        "done": bool(walk_resume.get("done", False)),
+        "seen_dirs": list(walk_resume.get("seen_dirs") or []),
+        "frontier": list(walk_resume.get("frontier") or []),
+    }
+
+    def _snapshot_restored_findings() -> list[dict]:
+        """Combine prior restored findings + current session's findings
+        (restored on a copy so masker namespace resets across resumes never
+        corrupt earlier findings)."""
+        cur = [dict(f) for f in ledger.findings]
+        if masker is not None:
+            restore_findings(cur, masker, restore_values=policy.mask_restore)
+        for f in cur:
+            f.setdefault("host", host)
+            f["share"] = share_name
+            f.setdefault("severity", "low")
+            f.setdefault("category", "other")
+        return list(prior_restored_findings) + cur
+
+    def _checkpoint(status: str = "in-progress"):
+        """Persist complete ledger + folder frontier + pending queue so a
+        paused/interrupted share resumes at t=0 with zero lost findings."""
         if state_sink is None:
             return
         try:
-            state_sink({"status": "in-progress",
-                        "ledger": {"verdicts": {k: dict(v) for k, v in ledger.verdicts.items()},
-                                   "unreadable": dict(ledger.unreadable),
-                                   "budget_skipped": list(ledger.budget_skipped)}})
+            with pending_lock:
+                pending_list = list(pending_map.values())
+            state_sink({
+                "status": status,
+                "ledger": {
+                    "verdicts": {kk: dict(v) for kk, v in ledger.verdicts.items()},
+                    "unreadable": dict(ledger.unreadable),
+                    "budget_skipped": list(ledger.budget_skipped),
+                    "bytes_read": ledger.bytes_read,
+                    "findings": _snapshot_restored_findings(),
+                    "artifacts": list(artifacts_found),
+                    "known_fps": list(known_fps),
+                },
+                "walk": {
+                    "done": bool(walk_state.get("done")),
+                    "seen_dirs": list(walk_state.get("seen_dirs") or []),
+                    "frontier": list(walk_state.get("frontier") or []),
+                    "pending_files": pending_list,
+                },
+            })
         except Exception:  # noqa: BLE001
             pass
 
     # ---- phase 1: walkers (producers — paths only) ---------------------- #
-    say("walk", f"[share] {host}/{share_name}: walking…")
     q: Queue = Queue()
     walk_done = threading.Event()
     pool = session.get_read_pool(host)
     walk_result: dict = {}
 
-    artifacts_found: list[dict] = []     # triage layer 2/4 (never read)
-    triage_none: list[str] = []         # no rule matched -> skipped, not read
-    known_fps: list[dict] = []          # discarded by the known-FP name rules
+    # Seed AI queue IMMEDIATELY with pending_files saved before pause (0-wait!)
+    seeded_files = walk_resume.get("pending_files") or []
+    for pf in seeded_files:
+        np = _norm(pf.get("path", ""))
+        prior = ledger.verdicts.get(np)
+        if prior and prior.get("verdict") not in (None, "UNRESOLVED"):
+            continue
+        with pending_lock:
+            if np not in pending_map:
+                pending_map[np] = dict(pf)
+                q.put(dict(pf))
 
     # Distilled experience playbook (loaded once per share → prompt-cache safe)
     from ..experience import load_active_playbook
@@ -336,12 +420,19 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
     pb_discards = playbook.approved_discard_names() if playbook else None
     pb_relays = playbook.extra_relay_exts if playbook else None
 
+    def _enqueue_file(f: dict) -> None:
+        np = _norm(f["path"])
+        with pending_lock:
+            if np not in pending_map:
+                pending_map[np] = dict(f)
+                q.put(dict(f))
+
     def _on_file(f):
         prior = ledger.verdicts.get(_norm(f["path"]))
         if prior and prior.get("verdict") not in (None, "UNRESOLVED"):
             return          # analyzed before the interruption — keep its verdict
         if not use_triage:
-            q.put(f)
+            _enqueue_file(f)
             return
         from ..patterns import triage as snaffler_triage
         verdict = snaffler_triage(
@@ -352,7 +443,7 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
         )
         kind = verdict["kind"]
         if kind == "relay" or (kind == "artifact" and verdict.get("read")):
-            q.put(f)                     # relay content -> LLM
+            _enqueue_file(f)             # relay content -> LLM
         elif kind in ("artifact", "green"):
             artifacts_found.append(
                 {"path": f["path"], "size": f.get("size", 0),
@@ -365,25 +456,41 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
         elif kind is None:
             triage_none.append(f["path"])
 
-    def _walk():
-        from ..patterns import DISCARD_EXTS
-        try:
-            files, dirs, skipped = _walk_share_files(
-                session.smb(host), share_name,
-                policy.dump_depth, policy.dump_max_files,
-                lambda line: say("walk", line),
-                skip_exts=DISCARD_EXTS if use_triage else set(policy.dump_skip_exts),
-                conn_pool=pool, walk_threads=session.read_threads,
-                on_file=_on_file)
-            walk_result.update(files=files, dirs=dirs, skipped=skipped)
-        except Exception as exc:  # noqa: BLE001 — surfaced via result
-            walk_result.update(error=str(exc), files=[], dirs=0, skipped=[])
-        finally:
-            walk_done.set()
-            q.put(None)
+    walker_thread = None
+    if walk_resume.get("done"):
+        say("walk", f"[share] {host}/{share_name}: folder walk already complete in checkpoint — skipping SMB walk")
+        walk_result.update(files=list(seeded_files), dirs=0, skipped=[])
+        walk_done.set()
+        q.put(None)
+    else:
+        say("walk", f"[share] {host}/{share_name}: walking"
+                    + (f" (resuming from {len(walk_state['frontier'])} saved dir(s))"
+                       if walk_resume.get("seen_dirs") else "…"))
 
-    threading.Thread(target=_walk, daemon=True,
-                     name=f"walk-{host}-{share_name}").start()
+        def _walk():
+            from ..patterns import DISCARD_EXTS
+            try:
+                files, dirs, skipped = _walk_share_files(
+                    session.smb(host), share_name,
+                    policy.dump_depth, policy.dump_max_files,
+                    lambda line: say("walk", line),
+                    skip_exts=DISCARD_EXTS if use_triage else set(policy.dump_skip_exts),
+                    conn_pool=pool, walk_threads=session.read_threads,
+                    on_file=_on_file,
+                    stop_event=stop_event,
+                    seed_seen_dirs=walk_resume.get("seen_dirs") or None,
+                    seed_frontier=walk_resume.get("frontier") if walk_resume.get("seen_dirs") else None,
+                    walk_state=walk_state)
+                walk_result.update(files=list(seeded_files) + files, dirs=dirs, skipped=skipped)
+            except Exception as exc:  # noqa: BLE001 — surfaced via result
+                walk_result.update(error=str(exc), files=list(seeded_files), dirs=0, skipped=[])
+            finally:
+                walk_done.set()
+                q.put(None)
+
+        walker_thread = threading.Thread(target=_walk, daemon=True,
+                                         name=f"walk-{host}-{share_name}")
+        walker_thread.start()
 
     # ---- phase 2: LLM worker (single consumer) -------------------------- #
     client = client_factory()
@@ -411,24 +518,31 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
                (_DIGEST_PROMPT + memory + "\n" if memory else "") +
                "Reply 'ready'.")
     if ledger.verdicts:
-        # fresh LLM session, carried coverage: mirror the context-reset digest
         opening += ("\n" + _DIGEST_PROMPT + ledger.digest() +
                     "\n(This continues an interrupted analysis of the same "
                     "share; checklist items above were already covered.)")
-    _new_session(opening)
-    llm_request(client, policy, messages, lambda l: say("ai", l), sem,
-                system_text=stream_system)
+    if resume:
+        # Zero-wait resume: skip the extra 'Reply ready' LLM handshake round-trip
+        messages = []
+        session_chars = 0
+    else:
+        _new_session(opening)
+        if not _stopped():
+            llm_request(client, policy, messages, lambda l: say("ai", l), sem,
+                        system_text=stream_system)
 
     try:
-        while True:
-            batch = _drain(q, k, wait_s, walk_done)
+        while not _stopped():
+            batch = _drain(q, k, wait_s, walk_done, stop_event=stop_event)
             if not batch:
-                if walk_done.is_set() and q.empty():
+                if _stopped() or (walk_done.is_set() and q.empty()):
                     break
                 continue
             # ---- read this group's files (serial, on this thread) ------ #
             entries = []
             for f in batch:
+                if _stopped():
+                    break
                 path = f["path"]
                 with budget_lock:
                     left = (policy.max_total_read_bytes
@@ -479,7 +593,7 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
                 entries.append({"path": path, "masked": masked,
                                 "size": f.get("size", len(data)),
                                 "head_truncated": head_trunc})
-            if not entries:
+            if not entries or _stopped():
                 continue
             total_seen += len(entries)
 
@@ -522,10 +636,12 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
             session_chars += len(text)
             verdicts, findings = parse_batch_response(text)
             for e in entries:
-                verdict = verdicts.get(_norm(e["path"]))
+                np = _norm(e["path"])
+                verdict = verdicts.get(np)
                 if verdict:
                     ledger.record(e["path"], verdict, "")
-                # entries without a verdict line stay UNRESOLVED
+                with pending_lock:
+                    pending_map.pop(np, None)
             for finding in findings:
                 finding.setdefault("path", entries[0]["path"])
                 ledger.findings.append(finding)
@@ -539,6 +655,43 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
                 read_conn.close()
             except Exception:  # noqa: BLE001
                 pass
+
+    # ---- graceful pause path (stop_event set): skip REDUCE & save exact state
+    if _stopped():
+        if walker_thread is not None and walker_thread.is_alive():
+            walker_thread.join(timeout=1.5)
+        while not q.empty():
+            try:
+                item = q.get_nowait()
+            except Empty:
+                break
+            if item is not None:
+                np = _norm(item["path"])
+                with pending_lock:
+                    pending_map.setdefault(np, dict(item))
+        _checkpoint(status="paused")
+        partial_findings = _snapshot_restored_findings()
+        stats = {"dirs_walked": walk_result.get("dirs", 0),
+                 "files_seen": len(ledger.verdicts) + len(pending_map),
+                 "files_dumped": len(ledger.verdicts),
+                 "files_artifacts": len(artifacts_found),
+                 "bytes_read": ledger.bytes_read, "errors": len(ledger.unreadable),
+                 "files_skipped_ext": len(walk_result.get("skipped", []))}
+        say("system", f"[share] {host}/{share_name}: PAUSED — "
+                      f"{len(ledger.verdicts)} verdict(s), {len(pending_map)} queued, "
+                      f"{len(walk_state.get('frontier') or [])} dir(s) saved for instant resume")
+        return {
+            "paused": True,
+            "report": f"#### Paused mid-share ({len(ledger.verdicts)} file(s) analyzed so far)\n"
+                      + ledger.checklist_md([]),
+            "findings": partial_findings,
+            "memory": ledger.digest(),
+            "masked": sum(masker.summary().values()) if masker else 0,
+            "masked_entities": masker.summary() if masker else {},
+            "stats": stats,
+            "artifacts": artifacts_found,
+            "known_fps": known_fps,
+        }
 
     # ---- drain remaining + coverage ------------------------------------- #
     while not q.empty():
@@ -620,11 +773,7 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
               + "\n\n#### Findings & summary (AI)\n" + reduce_text)
 
     # ---- finalize: restore + tag findings ------------------------------- #
-    findings = [dict(f) for f in ledger.findings] + artifact_findings
-    if masker is not None and policy.mask_restore:
-        restore_findings(findings, masker)
-    elif masker is not None:
-        restore_findings(findings, masker, restore_values=False)
+    findings = _snapshot_restored_findings() + artifact_findings
     if playbook is not None:
         playbook.annotate_findings(findings)
     for f in findings:

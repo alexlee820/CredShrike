@@ -29,13 +29,32 @@ MANIFEST_NAME = "run.json"
 STATE_DIR = "state"
 
 # coverage-shaping policy keys — a resume whose fingerprint differs on any of
-# these would silently cover a different file set, so mismatch refuses
+# these would silently cover a different file set, so mismatch refuses.
+# NOTE: 'model' is intentionally excluded so operators can switch LLM models /
+# endpoints mid-sweep (e.g., after hitting rate limits or quota).
 FINGERPRINT_POLICY_KEYS = (
     "analysis_mode", "analysis_triage", "analysis_group_files",
     "dump_depth", "dump_per_file_bytes", "dump_max_files", "dump_skip_exts",
     "exclude_hosts", "skip_dc", "scan_documents",
-    "model",
 )
+
+
+def apply_manifest_components(manifest: "RunManifest", policy) -> dict:
+    """Apply all saved sweep settings from a run manifest onto `policy`
+    (EXCEPT model / LLM endpoint / credentials) and return the original
+    orchestrator kwargs: {dc, domain_source, computers_filter, max_hosts}."""
+    comps = manifest.data.get("fingerprint_components") or {}
+    saved_pol = comps.get("policy") or {}
+    for key in FINGERPRINT_POLICY_KEYS:
+        if key in saved_pol and hasattr(policy, key):
+            val = saved_pol[key]
+            setattr(policy, key, list(val) if isinstance(val, list) else val)
+    return {
+        "dc": comps.get("dc") or "",
+        "domain_source": comps.get("domain_source") or "auto",
+        "computers_filter": comps.get("computers_filter") or "",
+        "max_hosts": comps.get("max_hosts") or None,
+    }
 
 
 def _policy_snapshot(policy) -> dict:
@@ -154,6 +173,10 @@ class RunManifest:
         self.data["budget"] = {"bytes_read": int(bytes_read),
                                "tool_calls": int(tool_calls),
                                "elapsed_s": round(float(elapsed_s), 1)}
+
+    def mark_paused(self) -> None:
+        self.data["status"] = "paused"
+        self.save()
 
     def mark_complete(self) -> None:
         self.data["status"] = "complete"
@@ -275,7 +298,10 @@ def scan_run_dirs(audit_dir: str, limit: int = 50) -> list:
             "status": data.get("status", "running"),
             "hosts_done": done, "hosts_total": len(order),
             "shares_done": sum(len(h.get("shares_done", [])) for h in hosts.values()),
-            "resumable": data.get("status") != "complete" and done < len(order),
+            "resumable": data.get("status") != "complete" and (
+                data.get("status") == "paused" or done < len(order)
+            ),
+            "settings": data.get("fingerprint_components") or {},
         })
     out.sort(key=lambda r: r["updated_at"], reverse=True)
     return out[:limit]

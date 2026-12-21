@@ -80,6 +80,9 @@ class RunState:
         self.context_override: dict | None = None
         self.session: AgentSession | None = None
         self.loop: AgentLoop | None = None
+        self.stop_event = threading.Event()
+        self.stopping = False
+        self.resumable = False
         self.lock = threading.Lock()
 
     def push(self, line: str) -> None:
@@ -142,6 +145,9 @@ class RunState:
             "id": self.id, "status": self.status, "created": self.created,
             "preset": self.preset, "target": self.target,
             "interactive": self.loop is not None,
+            "stoppable": True,
+            "stopping": self.stopping,
+            "resumable": self.resumable,
             "lines": self.lines[-300:],
             "events": self.events[-400:],
             "report": self.report, "error": self.error,
@@ -172,6 +178,7 @@ def _start_run(params: dict) -> str:
 
 
 def _execute_run(state: RunState) -> None:
+    inv_cache = None
     try:
         state.status = "running"
         params = state.params
@@ -185,6 +192,22 @@ def _execute_run(state: RunState) -> None:
         if policy.socks_proxy:
             from .socks_proxy import apply_socks_proxy
             apply_socks_proxy(policy.socks_proxy)
+
+        # Arm the shared inventory cache (<audit_dir>/.cache/inventory.db) for
+        # Web UI runs too so directory walks, shares, and file reads survive
+        # stops/resumes and repeat scans without re-hitting SMB.
+        from .inventory_cache import InventoryCache
+        from .smb_session import arm_inventory_cache, disarm_inventory_cache
+        cache_dir = (
+            os.path.dirname(os.path.abspath(params["resume_dir"]))
+            if params.get("resume_dir")
+            else (params.get("audit_dir") or DEFAULT_AUDIT_DIR)
+        )
+        inv_cache = InventoryCache.open(cache_dir, policy)
+        if inv_cache is not None:
+            if params.get("refresh_cache"):
+                inv_cache.wipe()
+            arm_inventory_cache(inv_cache)
 
         # default preset: bare runs (no preset AND no goal) → domain sweep;
         # normalize old spellings (full/full-domain/snaffler) to canonical.
@@ -243,29 +266,50 @@ def _execute_run(state: RunState) -> None:
             ),
         }
 
-        # resume an interrupted sweep: run params come from the manifest,
-        # credentials from this form; fingerprint mismatches surface as
-        # state.error via the except below
+        # resume an interrupted sweep: automatically inherit ALL original sweep
+        # settings from run.json (dc, domain_source, skip_dc, exclude_hosts,
+        # dump/triage/document settings) EXCEPT model / LLM endpoint / credentials
+        # so the operator can freely switch models on resume without fingerprint errors.
         if params.get("resume_dir"):
             from .agent.orchestrator import run_domain_sweep
-            from .runstate import RunManifest
+            from .runstate import RunManifest, apply_manifest_components
             resume_dir = params["resume_dir"]
-            RunManifest.load(resume_dir)   # fail fast on a bad path
+            mf = RunManifest.load(resume_dir)   # fail fast on a bad path
+            orig = apply_manifest_components(mf, policy)
+            state.context_override.update({
+                "dc": orig["dc"],
+                "domain_source": orig["domain_source"],
+                "analysis_mode": policy.analysis_mode,
+                "analysis_triage": policy.analysis_triage,
+                "skip_dc": bool(getattr(policy, "skip_dc", False)),
+                "exclude_hosts": list(getattr(policy, "exclude_hosts", None) or []),
+                "scan_documents": bool(getattr(policy, "scan_documents", True)),
+            })
             summary = run_domain_sweep(
                 credential=credential, policy=policy,
                 audit_dir=os.path.dirname(os.path.abspath(resume_dir)) or "runs",
+                dc=orig["dc"],
+                domain_source=orig["domain_source"],
+                computers_filter=orig["computers_filter"],
+                max_hosts=orig["max_hosts"],
                 focus=params.get("goal") or "",
                 client_factory=lambda: (_client_factory() if _client_factory
                                         else _build_client(params)),
                 echo=state.push, emit=state.push_event,
-                resume_dir=resume_dir)
+                resume_dir=resume_dir,
+                stop_event=state.stop_event,
+                inherit_manifest=True)
             done = sum(1 for h in summary["hosts"] if h["status"] == "done")
-            state.report = (f"Resumed run: {done}/{len(summary['hosts'])} host(s), "
+            stopped = bool(summary.get("stopped"))
+            prefix = "Paused run" if stopped else "Resumed run"
+            state.report = (f"{prefix}: {done}/{len(summary['hosts'])} host(s), "
                             f"{len(summary['merged']['credentials'])} credential(s). "
                             f"Report: {summary['index_html']}")
             state.report_html_path = summary["index_html"]
             state.audit_path = summary["run_dir"]
-            state.status = "done"
+            state.resumable = stopped
+            state.stopping = False
+            state.status = "stopped" if stopped else "done"
             return
 
         # 'host' preset with specific host(s) → orchestrator scoped to those hosts
@@ -286,14 +330,19 @@ def _execute_run(state: RunState) -> None:
                 emit=state.push_event,
                 source_override=lambda: [ComputerRecord(cn=h.split(".")[0], dns_name=h)
                                         for h in host_list],
-                concurrency=int(params.get("concurrency") or policy.read_threads))
+                concurrency=int(params.get("concurrency") or policy.read_threads),
+                stop_event=state.stop_event)
             done = sum(1 for h in summary["hosts"] if h["status"] == "done")
-            state.report = (f"Full scan: {done}/{len(summary['hosts'])} host(s), "
+            stopped = bool(summary.get("stopped"))
+            prefix = "Paused scan" if stopped else "Full scan"
+            state.report = (f"{prefix}: {done}/{len(summary['hosts'])} host(s), "
                             f"{len(summary['merged']['credentials'])} credential(s). "
                             f"Report: {summary['index_html']}")
             state.report_html_path = summary["index_html"]
             state.audit_path = summary["run_dir"]
-            state.status = "done"
+            state.resumable = stopped
+            state.stopping = False
+            state.status = "stopped" if stopped else "done"
             return
 
         if effective_preset == DOMAIN_PRESET:
@@ -310,14 +359,19 @@ def _execute_run(state: RunState) -> None:
                 client_factory=lambda: (_client_factory() if _client_factory
                                         else _build_client(params)),
                 echo=state.push,
-                emit=state.push_event)
+                emit=state.push_event,
+                stop_event=state.stop_event)
             done = sum(1 for h in summary["hosts"] if h["status"] == "done")
-            state.report = (f"Domain sweep: {done}/{len(summary['hosts'])} hosts swept, "
+            stopped = bool(summary.get("stopped"))
+            prefix = "Domain sweep paused" if stopped else "Domain sweep"
+            state.report = (f"{prefix}: {done}/{len(summary['hosts'])} hosts swept, "
                             f"{len(summary['merged']['credentials'])} unique credential(s). "
                             f"Index report: {summary['index_html']}")
             state.report_html_path = summary["index_html"]
             state.audit_path = summary["run_dir"]
-            state.status = "done"
+            state.resumable = stopped
+            state.stopping = False
+            state.status = "stopped" if stopped else "done"
             return
 
         audit = AuditLog.new_run(params.get("audit_dir") or "runs")
@@ -353,6 +407,13 @@ def _execute_run(state: RunState) -> None:
         if state.session is not None:
             try:
                 state.session.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if inv_cache is not None:
+            try:
+                from .smb_session import disarm_inventory_cache
+                disarm_inventory_cache(inv_cache)
+                inv_cache.close()
             except Exception:  # noqa: BLE001
                 pass
 
@@ -833,9 +894,35 @@ def stop_run(run_id):
     state = RUNS.get(run_id)
     if state is None:
         return jsonify({"error": "unknown run"}), 404
+    state.stopping = True
+    state.stop_event.set()
     if state.loop is not None:
         state.loop.stop_requested = True
+    state.push("[ui] stop requested — finishing current step and saving checkpoint…")
     return jsonify({"ok": True})
+
+
+@app.route("/api/runs/<run_id>/resume", methods=["POST"])
+def resume_run(run_id):
+    """One-click in-place resume of a stopped/paused sweep run, reusing its
+    in-memory credentials + run_dir and optionally overriding LLM model/endpoint."""
+    state = RUNS.get(run_id)
+    if state is None:
+        return jsonify({"error": "unknown run"}), 404
+    if state.status in ("starting", "running"):
+        return jsonify({"error": "run is still active"}), 409
+    run_dir = state.audit_path
+    if not run_dir or not os.path.isdir(run_dir):
+        return jsonify({"error": "run has no resumable checkpoint directory"}), 400
+    body = request.get_json(force=True, silent=True) or {}
+    new_params = dict(state.params)
+    new_params["resume_dir"] = run_dir
+    # Allow switching LLM model/protocol/endpoint/key freely on resume
+    for k in ("model", "api_protocol", "api_base_url", "api_key", "llm_proxy"):
+        if body.get(k):
+            new_params[k] = body[k]
+    new_id = _start_run(new_params)
+    return jsonify({"id": new_id})
 
 
 @app.route("/api/runs/<run_id>/report_html")

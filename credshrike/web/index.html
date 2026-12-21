@@ -1039,10 +1039,10 @@
         <div class="field full">
           <div class="guard-bar">
             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-              <input type="checkbox" id="skipDc" class="hidden"/>
-              <button type="button" id="skipDcBtn" class="dc-guard-btn" aria-pressed="false">
+              <input type="checkbox" id="skipDc" class="hidden" checked/>
+              <button type="button" id="skipDcBtn" class="dc-guard-btn active" aria-pressed="true">
                 <span id="skipDcIcon">🛡</span>
-                <span id="skipDcLabel">Skip Domain Controllers: OFF</span>
+                <span id="skipDcLabel">Skip Domain Controllers: ON (DC SMB Blocked)</span>
               </button>
               <span class="guard-note" id="skipDcNote">Click to prevent reading/scanning any Domain Controller over SMB (AD LDAP/ADWS discovery still works).</span>
             </div>
@@ -1472,7 +1472,7 @@
     </div>
 
     <div id="resumeHint" class="resume-banner hidden">
-      Resuming reuses the sweep parameters saved in the run manifest; credentials still come from this form. Coverage-shaping parameter changes are rejected.
+      Resuming automatically restores all original sweep settings (hosts, DC, transport, skip-DC, exclusions, triage) <strong>except your LLM Model / Endpoint / Key and credentials</strong> — you can freely switch models before resuming.
     </div>
   </section>
 
@@ -1501,6 +1501,7 @@
           </div>
           <div class="monitor-actions">
             <a id="reportHtmlBtn" class="btn btn-ok btn-sm hidden" href="#" target="_blank">⬇ Open HTML report</a>
+            <button type="button" class="btn-primary btn-sm hidden" id="resumeMonitorBtn">▶ Resume scan</button>
             <button type="button" class="btn-danger btn-sm hidden" id="stopBtn">■ Stop</button>
             <button type="button" class="btn-secondary btn-sm" id="newRunFromMonitorBtn">+ New run</button>
           </div>
@@ -2103,7 +2104,34 @@ $('startBtn').onclick = async () => {
 };
 
 $('stopBtn').onclick = () => {
-  if (runId) fetch(`/api/runs/${runId}/stop`, {method: 'POST'});
+  if (!runId) return;
+  $('stopBtn').disabled = true;
+  $('stopBtn').textContent = 'Stopping… (saving checkpoint)';
+  fetch(`/api/runs/${runId}/stop`, {method: 'POST'});
+};
+
+$('resumeMonitorBtn').onclick = async () => {
+  if (!runId) return;
+  $('resumeMonitorBtn').disabled = true;
+  try {
+    const res = await fetch(`/api/runs/${runId}/resume`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        model: $('model').value.trim(),
+        api_protocol: $('apiProtocol').value,
+        api_base_url: $('apiBaseUrl').value.trim(),
+        api_key: $('apiKey').value.trim(),
+        llm_proxy: $('llmProxy').value.trim(),
+      })
+    });
+    if (res.ok) {
+      const j = await res.json();
+      attachRun(j.id);
+    }
+  } finally {
+    $('resumeMonitorBtn').disabled = false;
+  }
 };
 
 $('followBtn').onclick = async () => {
@@ -2235,9 +2263,16 @@ async function poll() {
     $('monitorElapsed').textContent = `elapsed ${fmtElapsed(elapsed)}`;
   }
 
-  // Interactive controls (only active for custom / regex-sweep AgentLoop runs)
+  // Stop button works for ALL presets (domain / host / resume / custom / regex-sweep);
+  // Follow-up dock stays interactive-only; Resume button appears when paused/stopped.
   const interactive = Boolean(s.interactive);
-  $('stopBtn').classList.toggle('hidden', !interactive || !active);
+  const stopBtn = $('stopBtn');
+  stopBtn.classList.toggle('hidden', !active);
+  if (active) {
+    stopBtn.disabled = Boolean(s.stopping);
+    stopBtn.textContent = s.stopping ? 'Stopping… (saving checkpoint)' : '■ Stop';
+  }
+  $('resumeMonitorBtn').classList.toggle('hidden', active || !s.resumable);
   $('followupDockTab').classList.toggle('hidden', !interactive);
   $('followupWrap').classList.toggle('hidden', !interactive);
   $('sweepNoFollowup').classList.toggle('hidden', interactive);

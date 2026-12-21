@@ -12,6 +12,7 @@ import logging
 import ntpath
 import os
 import tempfile
+import threading
 from typing import Optional
 
 from impacket import smb, smb3
@@ -452,21 +453,30 @@ class ImpacketTransport(SMBSession, EnumerationTransport):
 # the established test trick — monkeypatch.setattr(smb_mod, "SMBSession",
 # fake) — keeps intercepting construction.
 _TRANSPORT_STACK: list = []
-_ACTIVE_CACHE = []
+_ACTIVE_CACHE: list = []
+_CACHE_STACK_LOCK = threading.Lock()
 
 
 def arm_inventory_cache(cache) -> None:
     """Make create_smb_session return cache-first sessions (run-scoped)."""
-    _ACTIVE_CACHE.append(cache)
+    with _CACHE_STACK_LOCK:
+        _ACTIVE_CACHE.append(cache)
 
 
-def disarm_inventory_cache() -> None:
-    if _ACTIVE_CACHE:
-        _ACTIVE_CACHE.pop()
+def disarm_inventory_cache(cache=None) -> None:
+    with _CACHE_STACK_LOCK:
+        if cache is not None:
+            for idx in range(len(_ACTIVE_CACHE) - 1, -1, -1):
+                if _ACTIVE_CACHE[idx] is cache:
+                    del _ACTIVE_CACHE[idx]
+                    return
+        elif _ACTIVE_CACHE:
+            _ACTIVE_CACHE.pop()
 
 
 def active_inventory_cache():
-    return _ACTIVE_CACHE[-1] if _ACTIVE_CACHE else None
+    with _CACHE_STACK_LOCK:
+        return _ACTIVE_CACHE[-1] if _ACTIVE_CACHE else None
 
 
 def arm_transport(provider, closer=None) -> None:

@@ -174,30 +174,34 @@ def _walk_share_files(smb_session, share_name: str, depth: int,
                        max_files: int, echo,
                        skip_exts: Optional[set] = None,
                        conn_pool=None, walk_threads: int = 1,
-                       on_file: Optional[Callable] = None) -> tuple[list[dict], int, list[dict]]:
+                       on_file: Optional[Callable] = None,
+                       stop_event: Optional[threading.Event] = None,
+                       seed_seen_dirs=None,
+                       seed_frontier=None,
+                       walk_state: Optional[dict] = None) -> tuple[list[dict], int, list[dict]]:
     """Phase 1: walk directory tree using PARALLEL BFS. All directories at the
     same level are listed concurrently.
 
-    Two listing modes, same filtering semantics:
-    * impacket (default): each listing borrows a pooled connection (SMB is
-      not thread-safe)
-    * batch-capable transports (hasattr submit_list_dir — the Cobalt Strike
-      transport): every directory in the level is SUBMITTED at once and the
-      level drains together — the teamserver bundles the tasks into the
-      beacon's existing check-ins, so a 30s-sleep beacon sweeps a whole
-      level per check-in instead of one directory per check-in.
-
-    ``on_file``: streaming hook — called with each discovered (filtered) file
-    dict as soon as it is seen (must be thread-safe, e.g. queue.put). Used by
-    analysis_mode=stream so the LLM worker starts while the walk runs."""
+    Supports graceful pause/resume via ``stop_event``, ``seed_seen_dirs``,
+    ``seed_frontier``, and ``walk_state`` so an interrupted share resumes from
+    the exact un-expanded folder frontier without re-walking old directories."""
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     skip = skip_exts if skip_exts is not None else DEFAULT_SKIP_EXTENSIONS
     files: list[dict] = []
     skipped: list[dict] = []
-    seen_dirs: set[str] = set()
+    seen_dirs: set[str] = set(seed_seen_dirs or ())
     dirs_walked = 0
     batched = hasattr(smb_session, "submit_list_dir")
+
+    def _stopped() -> bool:
+        return stop_event is not None and stop_event.is_set()
+
+    def _sync_state(frontier_items: list[tuple[str, int]], done_flag: bool) -> None:
+        if walk_state is not None:
+            walk_state["done"] = done_flag
+            walk_state["seen_dirs"] = sorted(seen_dirs)
+            walk_state["frontier"] = [[d, lvl] for d, lvl in frontier_items]
 
     def _ingest(res_path: str, listing: dict, level: int,
                 next_level: list[tuple[str, int]]) -> None:
@@ -212,7 +216,8 @@ def _walk_share_files(smb_session, share_name: str, depth: int,
                 continue
             child = f"{res_path}/{name}" if res_path else name
             if entry.get("is_dir") and level < depth:
-                next_level.append((child, level + 1))
+                if child not in seen_dirs:
+                    next_level.append((child, level + 1))
             elif not entry.get("is_dir"):
                 ext = "." + name.rsplit(".", 1)[-1].lower() if "." in name else ""
                 if ext in skip:
@@ -225,6 +230,8 @@ def _walk_share_files(smb_session, share_name: str, depth: int,
 
     def _list_one_dir(dir_path: str):
         """List one directory. Returns (path, listing_or_None, error_or_None)."""
+        if _stopped():
+            return dir_path, None, "__STOPPED__"
         conn = conn_pool.get(timeout=30) if conn_pool else smb_session
         try:
             listing = conn.list_dir(share_name, dir_path, max_entries=1000)
@@ -235,24 +242,36 @@ def _walk_share_files(smb_session, share_name: str, depth: int,
             if conn_pool:
                 conn_pool.put(conn)
 
-    # BFS level by level
-    current_level: list[tuple[str, int]] = [("", 0)]
-    while current_level and len(files) < max_files:
+    # BFS level by level (seeded from checkpoint frontier if resuming)
+    if seed_frontier is not None:
+        current_level: list[tuple[str, int]] = [
+            (str(item[0]), int(item[1])) for item in seed_frontier
+            if str(item[0]) not in seen_dirs
+        ]
+    else:
+        current_level = [("", 0)] if "" not in seen_dirs else []
+    _sync_state(current_level, not current_level)
+
+    while current_level and len(files) < max_files and not _stopped():
         next_level: list[tuple[str, int]] = []
+        unprocessed: list[tuple[str, int]] = []
 
         if batched:
-            # submit the WHOLE level, then drain it together
             tickets = {}
             for d, lvl in current_level:
+                if _stopped():
+                    unprocessed.append((d, lvl))
+                    continue
                 tickets[smb_session.submit_list_dir(share_name, d)] = (d, lvl)
             results = {}
-            while tickets:
+            while tickets and not _stopped():
                 for eid, res in smb_session.drain():
                     if eid in tickets:
                         results[tickets.pop(eid)] = res
-                if tickets:
-                    time.sleep(getattr(smb_session, "poll_interval", 0.5)
-                               or 0.5)
+                if tickets and not _stopped():
+                    time.sleep(min(0.2, getattr(smb_session, "poll_interval", 0.5) or 0.5))
+            if tickets:
+                unprocessed.extend(tickets.values())
             for (dir_path, level), res in results.items():
                 if dir_path in seen_dirs:
                     continue
@@ -270,9 +289,17 @@ def _walk_share_files(smb_session, share_name: str, depth: int,
                     futures = {pool.submit(_list_one_dir, d): (d, lvl) for d, lvl in current_level}
                     results = {futures[f]: f.result() for f in as_completed(futures)}
             else:
-                results = {(d, l): _list_one_dir(d) for d, l in current_level}
+                results = {}
+                for idx, (d, lvl) in enumerate(current_level):
+                    if _stopped():
+                        unprocessed.extend(current_level[idx:])
+                        break
+                    results[(d, lvl)] = _list_one_dir(d)
 
             for (dir_path, level), (res_path, listing, err) in results.items():
+                if err == "__STOPPED__":
+                    unprocessed.append((dir_path, level))
+                    continue
                 if res_path in seen_dirs:
                     continue
                 seen_dirs.add(res_path)
@@ -281,10 +308,16 @@ def _walk_share_files(smb_session, share_name: str, depth: int,
                     echo(f"  ! walk_error: {res_path or '/'} — {err}")
                     continue
                 _ingest(res_path, listing, level, next_level)
-        current_level = next_level
+        current_level = unprocessed + [x for x in next_level if x[0] not in seen_dirs]
+        _sync_state(current_level, False)
 
-    echo(f"  ⋮ walk done: {dirs_walked} dirs, {len(files)} to read, "
-         f"{len(skipped)} skipped (ext)")
+    walk_finished = (not _stopped()) and (not current_level or len(files) >= max_files)
+    _sync_state(current_level, walk_finished)
+    if _stopped():
+        echo(f"  ⋮ walk paused: {dirs_walked} dirs walked, {len(current_level)} dir(s) saved in frontier")
+    else:
+        echo(f"  ⋮ walk done: {dirs_walked} dirs, {len(files)} to read, "
+             f"{len(skipped)} skipped (ext)")
     return files, dirs_walked, skipped
 
 
@@ -796,7 +829,8 @@ def merge_findings(all_findings: list[dict]) -> dict:
 def _sweep_one_host(entry: dict, host: str, run_dir: str, credential: Credential,
                     policy: Policy, dc: str, domain_source: str, computers: list,
                     client_factory, echo, read_threads: int = 10,
-                    emit=None, state_store=None, focus: str = "") -> None:
+                    emit=None, state_store=None, focus: str = "",
+                    stop_event: Optional[threading.Event] = None) -> None:
     """Sweep ONE host using PER-SHARE context windows. File reads within each
     share use ThreadPoolExecutor (SMB I/O parallelism). LLM analysis is
     sequential (one share at a time — avoids rate-limit storms) in batch
@@ -823,7 +857,8 @@ def _sweep_one_host(entry: dict, host: str, run_dir: str, credential: Credential
                                    domain_source, dumpable, session, audit,
                                    client_factory, echo, emit,
                                    computers=[c.to_dict() for c in computers],
-                                   state_store=state_store, focus=focus)
+                                   state_store=state_store, focus=focus,
+                                   stop_event=stop_event)
             return
 
         all_findings: list[dict] = []
@@ -838,6 +873,11 @@ def _sweep_one_host(entry: dict, host: str, run_dir: str, credential: Credential
         prior = state_store.load_host(host) if state_store else {}
         entry.setdefault("shares_done", [])
         for si, share_info in enumerate(dumpable, 1):
+            if stop_event is not None and stop_event.is_set():
+                echo(f"[domain] {host}: stop requested — pausing before share {share_info['name']}")
+                entry["findings"] = all_findings
+                entry["status"] = "paused"
+                return
             share_name = share_info["name"]
             done_state = prior.get(share_name) or {}
             if done_state.get("status") == "done":
@@ -918,7 +958,8 @@ def _sweep_one_host(entry: dict, host: str, run_dir: str, credential: Credential
 
 def _sweep_one_host_stream(entry, host, credential, policy, dc, domain_source,
                            dumpable, session, audit, client_factory, echo, emit,
-                           computers=None, state_store=None, focus: str = ""):
+                           computers=None, state_store=None, focus: str = "",
+                           stop_event: Optional[threading.Event] = None):
     # ONE surrogate factory per host: shares analyzed concurrently still map
     # the same account to the same name (placeholder namespaces stay per share)
     from ..masking import build_surrogate_factory
@@ -945,17 +986,26 @@ def _sweep_one_host_stream(entry, host, credential, policy, dc, domain_source,
     all_artifacts: list[dict] = []
     all_known_fps: list[dict] = []
     lock = threading.Lock()
+    any_paused = False
 
     def _run_share(si_share):
+        nonlocal any_paused
         si, share_info = si_share
         share_name = share_info["name"]
-        # resume an interrupted share file-level: seed the ledger from the
-        # last in-progress checkpoint (if any) and checkpoint every batch
+        if stop_event is not None and stop_event.is_set():
+            with lock:
+                any_paused = True
+            return
+        # resume an interrupted/paused share file-level + folder-frontier level
         partial = (state_store.load(host, share_name) or {}) if state_store else {}
-        resume_ledger = partial.get("ledger") if partial.get("status") == "in-progress" else None
-        if resume_ledger:
+        resume_data = partial if partial.get("status") in ("in-progress", "paused") else None
+        if resume_data:
+            led = resume_data.get("ledger") or {}
+            wk = resume_data.get("walk") or {}
+            walk_desc = "done" if wk.get("done") else f"{len(wk.get('frontier') or [])} dir(s) left"
             echo(f"[share] {host}/{share_name}: resuming from checkpoint "
-                 f"({len(resume_ledger.get('verdicts') or {})} file(s) already verdicted)")
+                 f"({len(led.get('verdicts') or {})} file(s) verdicted, "
+                 f"{len(wk.get('pending_files') or [])} queued, walk={walk_desc})")
         # shares run concurrently: no cross-share memory chain in stream mode
         result = analyze_share_streaming(
             credential=credential, policy=policy, audit=audit, session=session,
@@ -966,14 +1016,18 @@ def _sweep_one_host_stream(entry, host, credential, policy, dc, domain_source,
             use_triage=bool(getattr(policy, "analysis_triage", False)),
             focus=focus,
             mask_factory=mask_factory,
-            resume=resume_ledger,
+            resume=resume_data,
+            stop_event=stop_event,
             state_sink=(lambda snap: state_store.save(host, share_name, snap))
             if state_store is not None else None)
         with lock:
             results[share_name] = result
-            if state_store is not None and result.get("status") != "reused":
+            if result.get("paused"):
+                any_paused = True
+            elif state_store is not None and result.get("status") != "reused":
                 state_store.save(host, share_name, dict(result, status="done"))
-                entry.setdefault("shares_done", []).append(share_name)
+                if share_name not in entry.setdefault("shares_done", []):
+                    entry["shares_done"].append(share_name)
 
     # shares already completed in a previous session are reused verbatim
     prior_states = state_store.load_host(host) if state_store else {}
@@ -984,7 +1038,8 @@ def _sweep_one_host_stream(entry, host, credential, policy, dc, domain_source,
         done_state = prior_states.get(share_name) or {}
         if done_state.get("status") == "done" and "stats" in done_state:
             results[share_name] = done_state
-            entry["shares_done"].append(share_name)
+            if share_name not in entry["shares_done"]:
+                entry["shares_done"].append(share_name)
             echo(f"[share] {host}/{share_name}: done in previous session — reusing")
         else:
             todo.append((si, share_info))
@@ -997,15 +1052,15 @@ def _sweep_one_host_stream(entry, host, credential, policy, dc, domain_source,
         share_name = share_info["name"]
         result = results.get(share_name)
         if result is None:
-            all_reports.append(f"### {share_name}\n(analysis failed)")
+            all_reports.append(f"### {share_name}\n(paused / not started)")
             continue
         for key in total_dump_stats:
-            total_dump_stats[key] += result["stats"].get(key, 0)
+            total_dump_stats[key] += result.get("stats", {}).get(key, 0)
         for entity, count in result.get("masked_entities", {}).items():
             masked_entities[entity] = masked_entities.get(entity, 0) + count
-        all_reports.append(f"### {share_name}\n{result['report']}")
-        all_findings.extend(result["findings"])
-        all_skipped.extend(result["stats"].get("skipped_list", []))
+        all_reports.append(f"### {share_name}\n{result.get('report', '')}")
+        all_findings.extend(result.get("findings") or [])
+        all_skipped.extend(result.get("stats", {}).get("skipped_list", []))
         all_artifacts.extend(result.get("artifacts", []))
         all_known_fps.extend(result.get("known_fps", []))
 
@@ -1014,7 +1069,8 @@ def _sweep_one_host_stream(entry, host, credential, policy, dc, domain_source,
                         all_skipped=all_skipped, masked_entities=masked_entities,
                         total_dump_stats=total_dump_stats, echo=echo,
                         domain_computers=computers,
-                        artifacts=all_artifacts, known_fps=all_known_fps)
+                        artifacts=all_artifacts, known_fps=all_known_fps,
+                        paused=any_paused or (stop_event is not None and stop_event.is_set()))
 
 
 def _collection_label(policy, transport) -> str:
@@ -1031,7 +1087,8 @@ def _collection_label(policy, transport) -> str:
 def _finish_host_report(entry, host, session, audit, policy,
                         all_findings, all_reports, all_skipped,
                         masked_entities, total_dump_stats, echo,
-                        domain_computers, artifacts=None, known_fps=None):
+                        domain_computers, artifacts=None, known_fps=None,
+                        paused: bool = False):
     """Assemble the per-host report (shared by batch and stream paths)."""
     from ..report import write_report
 
@@ -1069,21 +1126,25 @@ def _finish_host_report(entry, host, session, audit, policy,
     entry["html"] = os.path.basename(html_path)
     entry["masked"] = sum(masked_entities.values())
     entry["masked_entities"] = masked_entities
-    entry["status"] = "done"
-    echo(f"[domain] {host}: done — {len(all_findings)} finding(s), "
+    entry["status"] = "paused" if paused else "done"
+    echo(f"[domain] {host}: {'paused' if paused else 'done'} — {len(all_findings)} finding(s), "
          f"report {os.path.basename(html_path)}")
 
 
 def _sweep_host_with_retry(entry, host, run_dir, credential, policy, dc,
                            domain_source, computers, client_factory, echo,
                            read_threads=10, emit=None, state_store=None,
-                           focus: str = ""):
+                           focus: str = "",
+                           stop_event: Optional[threading.Event] = None):
     """Sweep one host with transient-error retry. Fills entry fields on
     success; records errors."""
     echo(f"[domain] {host}: START sweep")
     transient_markers = ("no answer", "connection reset", "broken pipe",
                          "unpack requires", "timed out", "timeout")
     for attempt in (1, 2):
+        if stop_event is not None and stop_event.is_set():
+            entry["status"] = "paused"
+            return
         if attempt == 2:
             echo(f"[domain] {host}: transient error — retrying once")
             time.sleep(3)
@@ -1093,7 +1154,8 @@ def _sweep_host_with_retry(entry, host, run_dir, credential, policy, dc,
             _sweep_one_host(entry, host, run_dir, credential, policy, dc,
                             domain_source, computers, client_factory, echo,
                             read_threads=read_threads, emit=emit,
-                            state_store=state_store, focus=focus)
+                            state_store=state_store, focus=focus,
+                            stop_event=stop_event)
             return
         except Exception as exc:  # noqa: BLE001
             message = str(exc).lower()
@@ -1217,7 +1279,9 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
                      source_override=None, reachable_check: Optional[Callable] = None,
                      concurrency: int = 0, emit=None,
                      resume_dir: Optional[str] = None,
-                     focus: str = "") -> dict:
+                     focus: str = "",
+                     stop_event: Optional[threading.Event] = None,
+                     inherit_manifest: bool = False) -> dict:
     """Sweep a domain. Hosts are SEQUENTIAL (one at a time — LLM analysis is
     the bottleneck, not host discovery). Within each share, files are read
     in PARALLEL via ThreadPoolExecutor (SMB I/O parallelism). The
@@ -1235,19 +1299,27 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
 
     # ---- resume vs fresh: establish run_dir + manifest -------------------- #
     from ..runstate import (RunManifest, ShareStateStore,
+                           apply_manifest_components,
                            fingerprint_components, fingerprint_diff,
                            load_host_result)
 
     resumed = resume_dir is not None
     if resumed:
         manifest = RunManifest.load(resume_dir)
-        changed = fingerprint_diff(
-            manifest.data.get("fingerprint_components") or {},
-            dc, domain_source, computers_filter, max_hosts, policy)
-        if changed:
-            raise ValueError(
-                "cannot resume — parameters changed since the run started: "
-                + ", ".join(changed))
+        if inherit_manifest:
+            orig = apply_manifest_components(manifest, policy)
+            dc = orig["dc"]
+            domain_source = orig["domain_source"]
+            computers_filter = orig["computers_filter"]
+            max_hosts = orig["max_hosts"]
+        else:
+            changed = fingerprint_diff(
+                manifest.data.get("fingerprint_components") or {},
+                dc, domain_source, computers_filter, max_hosts, policy)
+            if changed:
+                raise ValueError(
+                    "cannot resume — parameters changed since the run started: "
+                    + ", ".join(changed))
         from ..domain.base import ComputerRecord
         computers = [ComputerRecord(**d)
                      for d in manifest.data.get("computers") or []]
@@ -1355,7 +1427,12 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
                     r["bytes_read"] += deficit
                     break
 
+    stopped = False
     for index, host in enumerate(hosts, 1):
+        if stop_event is not None and stop_event.is_set():
+            stopped = True
+            echo("[domain] stop requested — pausing sweep and saving progress")
+            break
         entry = results[index - 1]
         if entry.get("status") == "done":
             echo(f"[domain] ({index}/{len(hosts)}) {host}: done in previous "
@@ -1394,10 +1471,15 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
         _sweep_host_with_retry(entry, host, run_dir, credential, policy, dc,
                                domain_source, computers, client_factory, echo,
                                read_threads=concurrency, emit=emit,
-                               state_store=state_store, focus=focus)
+                               state_store=state_store, focus=focus,
+                               stop_event=stop_event)
         _update_manifest_host(manifest, entry, started,
                               total_bytes=sum(r["bytes_read"] for r in results),
                               total_calls=sum(r["tool_calls"] for r in results))
+        if stop_event is not None and stop_event.is_set():
+            stopped = True
+            echo(f"[domain] paused cleanly after {host} — resume anytime from {run_dir}")
+            break
 
     all_results = results + excluded_entries
     merged = merge_findings([f for r in results for f in r["findings"]])
@@ -1412,11 +1494,15 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
     write_domain_index(index_path, context=context, hosts=all_results,
                        merged=merged, computers=[c.to_dict() for c in computers])
 
-    manifest.mark_complete()
+    if stopped:
+        manifest.mark_paused()
+    else:
+        manifest.mark_complete()
     done = sum(1 for r in results if r["status"] == "done")
     n_creds = len(merged["credentials"])
     elapsed = int(time.time() - started)
-    echo(f"[domain] sweep complete: {done}/{len(results)} hosts swept"
+    label = "sweep paused" if stopped else "sweep complete"
+    echo(f"[domain] {label}: {done}/{len(results)} hosts done"
          + (f" ({len(excluded_entries)} skipped/excluded)" if excluded_entries else "")
          + f", {n_creds} unique credential(s), {elapsed}s — index: {index_path}")
     from ..smb_session import active_inventory_cache
@@ -1428,7 +1514,7 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
              f"from {cache_stats['db_path']}")
     return {"hosts": all_results, "merged": merged, "index_html": index_path,
             "run_dir": run_dir, "computers": [c.to_dict() for c in computers],
-            "resumed": resumed, "cache": cache_stats}
+            "resumed": resumed, "stopped": stopped, "cache": cache_stats}
 
 
 def _update_manifest_host(manifest, entry: dict, started: float,
