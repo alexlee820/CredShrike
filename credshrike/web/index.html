@@ -393,7 +393,7 @@
 
   .preset-grid {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
     gap: 10px;
     margin-bottom: 16px;
   }
@@ -494,6 +494,38 @@
   }
   .subpane { display: flex; flex-direction: column; gap: 14px; }
   .summary-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+  .date-combo { display: flex; align-items: center; gap: 6px; }
+  .date-combo input[type="text"], .date-combo input:not([type]) { flex: 1; min-width: 0; }
+  .date-combo input[type="date"] {
+    width: 132px; flex: none; padding: 6px 8px; font-family: var(--mono); font-size: 12px;
+  }
+  .inv-bar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 8px; padding: 10px 12px; margin-bottom: 10px;
+    border-radius: 9px; background: var(--subtle); border: 1px solid var(--soft);
+  }
+  .inv-analytics {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px; margin-bottom: 10px;
+  }
+  .inv-box {
+    padding: 9px 11px; border-radius: 8px; background: var(--field);
+    border: 1px solid var(--soft);
+  }
+  .inv-box-title {
+    font-size: 11px; font-weight: 680; text-transform: uppercase; letter-spacing: 0.05em;
+    color: var(--sub); margin-bottom: 6px;
+  }
+  .inv-chip { cursor: pointer; transition: border-color 0.15s, background 0.15s; }
+  .inv-chip:hover { border-color: var(--a); }
+  .inv-chip.active { background: color-mix(in srgb, var(--a) 18%, var(--subtle)); border-color: var(--a); color: var(--a); }
+  .inv-period-row {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 10px;
+  }
+  .inv-period-row input { height: 30px; font-size: 12px; padding: 0 8px; }
+  .inv-period-row input[type="date"] { width: 126px; }
+  .inv-period-row .mono-input { width: 130px; }
+  @media (max-width: 820px) { .inv-analytics { grid-template-columns: 1fr; } }
 
   .toggle-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
   .toggle-row {
@@ -1044,6 +1076,7 @@
             <select id="preset" class="hidden" aria-label="Preset">
               <option value="domain" selected>domain — sweep every computer (default)</option>
               <option value="host">host — explicit host(s), review every file</option>
+              <option value="inventory">inventory — 0 LLM calls, catalog files to scan</option>
               <option value="regex-sweep">regex-sweep — fast regex triage + AI judgment</option>
               <option value="custom">custom goal</option>
             </select>
@@ -1056,6 +1089,10 @@
               <button type="button" class="preset-card" data-preset="host">
                 <div class="preset-top"><span class="preset-name">Host Sweep</span><span class="preset-tag">targeted</span></div>
                 <div class="preset-desc">Full-content LLM review of explicit host(s) with parallel reads.</div>
+              </button>
+              <button type="button" class="preset-card" data-preset="inventory">
+                <div class="preset-top"><span class="preset-name">Inventory Only</span><span class="preset-tag">0 LLM</span></div>
+                <div class="preset-desc">Walk domain/hosts &amp; catalog all files to scan (SQLite + CSV, zero AI cost).</div>
               </button>
               <button type="button" class="preset-card" data-preset="regex-sweep">
                 <div class="preset-top"><span class="preset-name">Regex Sweep</span><span class="preset-tag">fast</span></div>
@@ -1111,8 +1148,50 @@
           <div class="panel">
             <div class="chunk">
               <div class="chunk-head">
-                <h2><span class="num">2</span>Target Auth &amp; Pivot</h2>
+                <h2><span class="num">2</span>File Transport &amp; Auth</h2>
               </div>
+
+              <select id="transport" class="hidden" aria-label="File transport">
+                <option value="impacket" selected>impacket — Direct SMB sockets</option>
+                <option value="cs-mcp">cs-mcp — Cobalt Strike Beacon via MCP</option>
+              </select>
+              <div class="seg" id="transportSeg" aria-label="Enumeration transport">
+                <button type="button" class="seg-btn active" data-transport="impacket">Direct SMB (Impacket)</button>
+                <button type="button" class="seg-btn" data-transport="cs-mcp">Cobalt Strike MCP</button>
+              </div>
+
+              <div id="csMcpFields" class="hidden" style="margin-bottom:14px">
+                <div class="sweep-note" style="margin-bottom:12px">
+                  <strong>Read-only Beacon MCP</strong>: enumerates shares &amp; downloads files via official Cobalt Strike MCP (<code>ls</code> / <code>net view</code> / <code>download</code>) under the beacon's own domain context.
+                </div>
+                <div class="grid2">
+                  <div class="field full">
+                    <label for="csMcpUrl">CS MCP server URL <span class="label-hint">required</span></label>
+                    <input id="csMcpUrl" class="mono-input" placeholder="http://teamserver:50051"/>
+                  </div>
+                  <div class="field full">
+                    <label for="csMcpToken">MCP bearer token <span class="label-hint">optional</span></label>
+                    <div class="input-wrap">
+                      <input id="csMcpToken" type="password" placeholder="Bearer token" autocomplete="off"/>
+                      <button type="button" class="eye-btn" data-toggle-pw="csMcpToken" title="Show/hide MCP token" aria-label="Show or hide MCP token"><i data-i="eye"></i></button>
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label for="csBeacon">Beacon <span class="label-hint">auto / affinity / ID</span></label>
+                    <input id="csBeacon" class="mono-input" placeholder="auto"/>
+                  </div>
+                  <div class="field">
+                    <label for="csDeadlineMin">Deadline <span class="label-hint">minutes</span></label>
+                    <input id="csDeadlineMin" type="number" min="1" placeholder="30"/>
+                  </div>
+                  <div class="field full">
+                    <label for="csSleepBoost">Sleep boost <span class="label-hint">optional · boost:restore</span></label>
+                    <input id="csSleepBoost" class="mono-input" placeholder="5 50:60 50"/>
+                  </div>
+                </div>
+              </div>
+
+              <div class="sub-divider" id="authSectionDivider" style="margin-top:0">SMB / AD Credentials</div>
 
               <select id="authType" class="hidden" aria-label="Auth type">
                 <option value="password" selected>password</option>
@@ -1259,7 +1338,45 @@
                 </div>
               </div>
 
+              <div class="grid2">
+                <div class="field">
+                  <label for="modifiedAfter">Modified from (after) <span class="label-hint">date picker, YYYY-MM-DD or 30d/90d/1y</span></label>
+                  <div class="date-combo">
+                    <input id="modifiedAfter" class="mono-input" placeholder="e.g. 2025-01-01 or 90d (empty = all)"/>
+                    <input id="modifiedAfterPicker" type="date" aria-label="Pick modified from date" title="Pick exact start date"/>
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="modifiedBefore">Modified to (before) <span class="label-hint">date picker, YYYY-MM-DD or 30d/1y</span></label>
+                  <div class="date-combo">
+                    <input id="modifiedBefore" class="mono-input" placeholder="e.g. 2024-12-31 or 1y (empty = now)"/>
+                    <input id="modifiedBeforePicker" type="date" aria-label="Pick modified to date" title="Pick exact end date"/>
+                  </div>
+                </div>
+                <div class="field full">
+                  <div class="row" style="flex-wrap:wrap;gap:6px">
+                    <span class="label-hint">Quick period:</span>
+                    <button type="button" class="btn sm" data-period-after="30d" data-period-before="">Last 30d</button>
+                    <button type="button" class="btn sm" data-period-after="90d" data-period-before="">Last 90d</button>
+                    <button type="button" class="btn sm" data-period-after="1y" data-period-before="">Last 1y</button>
+                    <button type="button" class="btn sm" data-period-after="" data-period-before="1y">Older than 1y</button>
+                    <button type="button" class="btn sm" data-period-after="" data-period-before="">Clear</button>
+                  </div>
+                </div>
+              </div>
+
               <div class="toggle-list">
+                <label class="toggle-row" for="prioritizeFolders">
+                  <div class="toggle-copy">
+                    <span class="toggle-title">Prioritize high-risk folders</span>
+                    <span class="toggle-desc">Walk P0/P1 folders (Passwords, IT, Finance, HR, Scripts, Backup) before Archive/Logs.</span>
+                  </div>
+                  <span class="switch">
+                    <input type="checkbox" id="prioritizeFolders" checked/>
+                    <span class="switch-track"></span>
+                  </span>
+                </label>
+
                 <label class="toggle-row" for="analysisTriage">
                   <div class="toggle-copy">
                     <span class="toggle-title">Snaffler 4-layer triage</span>
@@ -1557,6 +1674,13 @@
           <div id="resumeHint" class="resume-banner hidden">
             Resuming inherits all original sweep settings (hosts, DC, transport, skip-DC, exclusions, triage) <strong>except LLM Model / Endpoint / Key and credentials</strong>.
           </div>
+          <div id="fromInvBanner" class="resume-banner hidden" style="margin-top:8px">
+            <div class="between" style="gap:8px">
+              <span><strong>From Inventory (0 SMB dir walks)</strong>: <code id="fromInvPath"></code></span>
+              <button type="button" class="btn sm" id="clearFromInvBtn">Clear</button>
+            </div>
+            <div style="margin-top:4px;font-size:11.5px;color:var(--muted)">Reads pre-cataloged pending files directly in P0→P3 priority order using your credentials, period filters, and LLM settings.</div>
+          </div>
         </div>
         <div class="chunk">
           <button id="startBtn" type="button" class="btn primary launch-cta"><i data-i="play"></i>Start run</button>
@@ -1760,10 +1884,89 @@
         <div class="panelbody">
           <div class="subtabs" id="dockTabs">
             <button type="button" class="subtab active" data-dock="report">Summary / Report</button>
+            <button type="button" class="subtab" id="inventoryDockTab" data-dock="inventory">File Inventory <span id="invCountBadge" class="pill" style="margin-left:3px">0</span></button>
             <button type="button" class="subtab" data-dock="flagged">Flagged Files <span id="flaggedCount" class="pill" style="margin-left:3px">0</span></button>
             <button type="button" class="subtab hidden" id="followupDockTab" data-dock="followup">Follow-up Goal</button>
           </div>
           <div id="dock-report"><div id="report">—</div></div>
+          <div id="dock-inventory" class="hidden">
+            <div class="inv-bar">
+              <div>
+                <div class="summary-pills" id="invSummaryPills"><span class="pill">No inventory yet</span></div>
+                <div id="invMatchSummary" style="font-size:12px;color:var(--muted);margin-top:5px">Run an Inventory Only scan or domain sweep to inspect all candidate files.</div>
+              </div>
+              <div class="row" style="flex-wrap:wrap;gap:7px">
+                <button type="button" class="btn primary sm hidden" id="scanFromInvBtn"><i data-i="play"></i>Start AI Scan on Inventory</button>
+                <a id="invCsvBtn" class="btn ok sm hidden" href="#" target="_blank">Export CSV</a>
+                <button type="button" class="btn sm" id="refreshInvBtn"><i data-i="refresh"></i>Refresh</button>
+              </div>
+            </div>
+
+            <div class="inv-analytics hidden" id="invAnalytics">
+              <div class="inv-box">
+                <div class="inv-box-title">Extension Distribution (click to filter)</div>
+                <div class="summary-pills" id="invExtPills"><span class="pill">—</span></div>
+              </div>
+              <div class="inv-box">
+                <div class="inv-box-title">Highest-Risk Folders (P0 → P3 · click to filter)</div>
+                <div class="summary-pills" id="invTopFolders"><span class="pill">—</span></div>
+              </div>
+            </div>
+
+            <div class="between" style="flex-wrap:wrap;gap:8px;margin-bottom:8px">
+              <div class="row" style="flex-wrap:wrap;gap:7px">
+                <select id="invStatusFilter" style="width:auto;height:30px;padding:0 10px;font-size:12px">
+                  <option value="">All statuses</option>
+                  <option value="pending">pending (to scan)</option>
+                  <option value="found">found</option>
+                  <option value="clean">clean</option>
+                  <option value="dedup">dedup</option>
+                  <option value="artifact">artifact</option>
+                  <option value="skipped_period">skipped_period</option>
+                  <option value="skipped_gpo">skipped_gpo</option>
+                </select>
+                <select id="invPrioFilter" style="width:auto;height:30px;padding:0 10px;font-size:12px">
+                  <option value="">Exact tier: All</option>
+                  <option value="0">P0-Critical only</option>
+                  <option value="1">P1-High only</option>
+                  <option value="2">P2-Normal only</option>
+                  <option value="3">P3-Low only</option>
+                </select>
+                <select id="invMaxPrioFilter" style="width:auto;height:30px;padding:0 10px;font-size:12px">
+                  <option value="">Max tier: All (P0–P3)</option>
+                  <option value="0">Up to P0-Critical</option>
+                  <option value="1">Up to P1-High (P0+P1)</option>
+                  <option value="2">Up to P2-Normal (P0–P2)</option>
+                </select>
+                <select id="invExtFilter" style="width:auto;height:30px;padding:0 10px;font-size:12px">
+                  <option value="">All extensions</option>
+                </select>
+                <input id="invSearch" type="search" class="log-search" placeholder="Filter path/host/folder…"/>
+              </div>
+            </div>
+
+            <div class="inv-period-row">
+              <span class="label-hint">Slice by Modified Period:</span>
+              <input id="invModAfter" class="mono-input" placeholder="After (90d / YYYY-MM-DD)"/>
+              <input id="invModAfterPicker" type="date" aria-label="Inventory filter start date"/>
+              <span class="label-hint">→</span>
+              <input id="invModBefore" class="mono-input" placeholder="Before (1y / YYYY-MM-DD)"/>
+              <input id="invModBeforePicker" type="date" aria-label="Inventory filter end date"/>
+              <button type="button" class="btn sm" data-inv-period-after="30d" data-inv-period-before="">30d</button>
+              <button type="button" class="btn sm" data-inv-period-after="90d" data-inv-period-before="">90d</button>
+              <button type="button" class="btn sm" data-inv-period-after="1y" data-inv-period-before="">1y</button>
+              <button type="button" class="btn sm" data-inv-period-after="" data-inv-period-before="1y">&gt;1y</button>
+              <button type="button" class="btn sm" data-inv-period-after="" data-inv-period-before="">Clear</button>
+              <span id="invFilterErr" style="font-size:11.5px;color:var(--high)"></span>
+            </div>
+
+            <div style="overflow-x:auto;max-height:360px;overflow-y:auto">
+              <table class="runs-table">
+                <thead><tr><th>Priority</th><th>Host / Share</th><th>Path</th><th>Modified</th><th>Size</th><th>Status</th></tr></thead>
+                <tbody id="invTableBody"><tr><td colspan="6" class="empty-row">Run a sweep or Inventory Only scan to populate the domain file inventory.</td></tr></tbody>
+              </table>
+            </div>
+          </div>
           <div id="dock-flagged" class="hidden"><div id="flagged">—</div></div>
           <div id="dock-followup" class="hidden">
             <div id="followupWrap">
@@ -2074,6 +2277,9 @@ let logQuery = '';
 let catFilter = '';
 let currentView = 'configure';
 let lastPhaseKey = '';
+let fromInventoryDir = '';
+let lastInvData = null;
+let autoOpenedInvForRun = '';
 
 // Draw 60 radial ticks inside the circular meter once
 $('ticks').innerHTML = Array.from({length: 60}, (_, i) =>
@@ -2113,7 +2319,7 @@ function syncPresetUI() {
     card.classList.toggle('active', card.dataset.preset === preset);
   });
   const custom = preset === 'custom';
-  $('goalWrap').style.display = preset === 'regex-sweep' ? 'none' : '';
+  $('goalWrap').style.display = (preset === 'regex-sweep' || preset === 'inventory') ? 'none' : '';
   $('goalLabel').textContent = custom ? 'Goal' : 'Focus (optional — extra instructions for the analysis)';
   $('goal').placeholder = custom
     ? 'audit the IT share for credentials and weak ACLs'
@@ -2130,6 +2336,23 @@ document.querySelectorAll('#presetCards .preset-card').forEach(card => {
   };
 });
 $('preset').onchange = syncPresetUI;
+
+function syncTransportUI() {
+  const tr = $('transport').value;
+  const isMcp = tr === 'cs-mcp';
+  document.querySelectorAll('#transportSeg .seg-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.transport === tr);
+  });
+  $('csMcpFields').classList.toggle('hidden', !isMcp);
+  $('authSectionDivider').textContent = isMcp
+    ? 'AD Discovery Credentials (optional for Host Sweep)'
+    : 'SMB / AD Credentials';
+  updateConfigSummary();
+}
+document.querySelectorAll('#transportSeg .seg-btn').forEach(btn => {
+  btn.onclick = () => { $('transport').value = btn.dataset.transport; syncTransportUI(); };
+});
+$('transport').onchange = syncTransportUI;
 
 function syncAuthUI() {
   const t = $('authType').value;
@@ -2209,13 +2432,21 @@ function updateConfigSummary() {
   if ($('maskSecrets').checked) maskParts.push('Secrets');
   if ($('maskSemantic').checked) maskParts.push('GLiNER');
 
-  const isSweep = ['domain', 'host'].includes(preset);
+  const isSweep = ['domain', 'host', 'inventory'].includes(preset);
   const hasCap = $('maxReadMiB').value || $('maxToolCalls').value || $('wallClock').value;
+  const modAfter = $('modifiedAfter').value.trim();
+  const modBefore = $('modifiedBefore').value.trim();
+  const periodLabel = (modAfter || modBefore)
+    ? `${modAfter || '∞'} → ${modBefore || 'now'}`
+    : 'All dates';
+  const prioOn = $('prioritizeFolders').checked;
 
   const pills = [
     `<span class="pill on">${mode}${triage ? ' + triage' : ''}</span>`,
     `<span class="pill">GPO: ${esc(gpo)}</span>`,
   ];
+  if (prioOn) pills.push(`<span class="pill on">Priority walk</span>`);
+  if (modAfter || modBefore) pills.push(`<span class="pill warn">Period: ${esc(periodLabel)}</span>`);
   if ($('dedupContent').checked) pills.push(`<span class="pill on">SHA-256 Dedup</span>`);
   if ($('scanDocuments').checked) pills.push(`<span class="pill on">PDF/Office</span>`);
   if ($('usePlaybook').checked) pills.push(`<span class="pill on">Playbook</span>`);
@@ -2228,21 +2459,33 @@ function updateConfigSummary() {
   $('cfgSummaryPills').innerHTML = pills.join('');
 
   const resumeSel = $('resumeRun').value;
+  const tr = $('transport').value;
+  const isMcp = tr === 'cs-mcp';
+  const transportVal = isMcp
+    ? `Cobalt Strike MCP (${$('csBeacon').value.trim() || 'auto'})`
+    : 'Direct SMB (Impacket)';
   const targetVal = resumeSel
     ? 'Resume: ' + resumeSel.split('\\').join('/').split('/').pop()
-    : ($('host').value.trim() || $('dc').value.trim() || 'All domain computers');
+    : fromInventoryDir
+      ? 'Inventory: ' + fromInventoryDir.split('\\').join('/').split('/').pop()
+      : ($('host').value.trim() || $('dc').value.trim() || 'All domain computers');
   const modelVal = $('model').value.trim() || ($('apiProtocol').value === 'openai' ? 'default (OpenAI)' : 'default (Anthropic)');
-  const authVal = `${$('authType').value.toUpperCase()}${$('username').value.trim() ? ' · ' + $('username').value.trim() : ''}`;
-  const budgetVal = isSweep && !hasCap ? 'OFF (sweep)' : (hasCap ? 'Custom caps' : 'Default');
+  const authVal = isMcp && !$('username').value.trim()
+    ? 'Beacon context'
+    : `${$('authType').value.toUpperCase()}${$('username').value.trim() ? ' · ' + $('username').value.trim() : ''}`;
+  const budgetVal = (isSweep || fromInventoryDir) && !hasCap ? 'OFF (sweep)' : (hasCap ? 'Custom caps' : 'Default');
 
   $('setupSummaryPairs').innerHTML =
-    pairHtml('Mode', resumeSel ? 'Resume sweep' : preset.toUpperCase(), 'cyan') +
+    pairHtml('Mode', resumeSel ? 'Resume sweep' : (fromInventoryDir ? 'AI FROM INVENTORY' : preset.toUpperCase()), 'cyan') +
+    pairHtml('File transport', transportVal, isMcp ? 'warn' : 'ok') +
     pairHtml('Target / DC', targetVal) +
     pairHtml('Skip DC SMB', skipDc ? 'ON (Protected)' : 'OFF', skipDc ? 'ok' : 'warn') +
     pairHtml('Excluded hosts', exCount ? `${exCount} rule(s)` : 'None') +
     pairHtml('Auth', authVal) +
     pairHtml('Model', modelVal) +
-    pairHtml('Analysis', `${mode}${triage ? ' + triage' : ''}`) +
+    pairHtml('Analysis', preset === 'inventory' ? 'Inventory Only (0 LLM)' : `${mode}${triage ? ' + triage' : ''}`) +
+    pairHtml('Modified period', periodLabel, (modAfter || modBefore) ? 'warn' : '') +
+    pairHtml('Folder priority', prioOn ? 'High-risk first (P0→P3)' : 'Standard BFS', prioOn ? 'ok' : '') +
     pairHtml('Speedups', `GPO:${gpo} · Dedup:${$('dedupContent').checked ? 'ON' : 'OFF'}`) +
     pairHtml('Documents', $('scanDocuments').checked ? 'PDF / Word / Excel ON' : 'OFF') +
     pairHtml('PasteGuard', maskParts.length ? maskParts.join(' + ') : 'OFF', maskParts.length ? 'ok' : 'warn') +
@@ -2252,27 +2495,291 @@ function updateConfigSummary() {
 
 for (const id of [
   'dc', 'host', 'username', 'model', 'domainSource', 'analysisMode', 'analysisTriage',
+  'csMcpUrl', 'csBeacon', 'csDeadlineMin', 'csSleepBoost',
+  'modifiedAfter', 'modifiedBefore', 'prioritizeFolders',
   'scanDocuments', 'usePlaybook', 'gpoMode', 'dedupContent', 'excludeHosts',
   'maskPii', 'maskSecrets', 'maskSemantic', 'debugMode', 'maxReadMiB', 'maxToolCalls', 'wallClock'
 ]) {
   $(id).addEventListener('change', updateConfigSummary);
-  if (['dc', 'host', 'username', 'model', 'excludeHosts'].includes(id)) {
+  if (['dc', 'host', 'username', 'model', 'excludeHosts', 'csMcpUrl', 'csBeacon', 'modifiedAfter', 'modifiedBefore'].includes(id)) {
     $(id).addEventListener('input', updateConfigSummary);
   }
 }
+
+function _syncDatePicker(textId, pickerId) {
+  const v = ($(textId).value || '').trim();
+  $(pickerId).value = /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : '';
+}
+function _bindDateCombo(textId, pickerId, onChange) {
+  $(pickerId).addEventListener('change', () => {
+    $(textId).value = $(pickerId).value || '';
+    onChange();
+  });
+  $(textId).addEventListener('input', () => {
+    _syncDatePicker(textId, pickerId);
+  });
+}
+_bindDateCombo('modifiedAfter', 'modifiedAfterPicker', updateConfigSummary);
+_bindDateCombo('modifiedBefore', 'modifiedBeforePicker', updateConfigSummary);
+
+document.querySelectorAll('[data-period-after]').forEach(btn => {
+  btn.onclick = () => {
+    $('modifiedAfter').value = btn.dataset.periodAfter || '';
+    $('modifiedBefore').value = btn.dataset.periodBefore || '';
+    _syncDatePicker('modifiedAfter', 'modifiedAfterPicker');
+    _syncDatePicker('modifiedBefore', 'modifiedBeforePicker');
+    updateConfigSummary();
+  };
+});
+
+function setFromInventory(dir) {
+  fromInventoryDir = (dir || '').trim();
+  if (fromInventoryDir) {
+    $('resumeRun').value = '';
+    $('resumeHint').classList.add('hidden');
+    $('fromInvPath').textContent = fromInventoryDir.split('\\').join('/').split('/').pop();
+    $('fromInvBanner').classList.remove('hidden');
+  } else {
+    $('fromInvBanner').classList.add('hidden');
+    $('fromInvPath').textContent = '';
+  }
+  updateConfigSummary();
+}
+$('clearFromInvBtn').onclick = () => setFromInventory('');
 
 /* ==================== Monitor Output Dock Tabs ==================== */
 function switchDock(name) {
   document.querySelectorAll('#dockTabs .subtab').forEach(b => {
     b.classList.toggle('active', b.dataset.dock === name);
   });
-  for (const d of ['report', 'flagged', 'followup']) {
+  for (const d of ['report', 'inventory', 'flagged', 'followup']) {
     $('dock-' + d).classList.toggle('hidden', d !== name);
   }
+  if (name === 'inventory' && runId) loadRunInventory();
 }
 document.querySelectorAll('#dockTabs .subtab').forEach(btn => {
   btn.onclick = () => switchDock(btn.dataset.dock);
 });
+
+function _buildInvFilterParams() {
+  const qs = new URLSearchParams();
+  if ($('invStatusFilter').value) qs.set('status', $('invStatusFilter').value);
+  if ($('invPrioFilter').value !== '') qs.set('priority', $('invPrioFilter').value);
+  if ($('invMaxPrioFilter').value !== '') qs.set('max_priority', $('invMaxPrioFilter').value);
+  if ($('invExtFilter').value) qs.set('ext', $('invExtFilter').value);
+  if ($('invSearch').value.trim()) qs.set('q', $('invSearch').value.trim());
+  if ($('invModAfter').value.trim()) qs.set('modified_after', $('invModAfter').value.trim());
+  if ($('invModBefore').value.trim()) qs.set('modified_before', $('invModBefore').value.trim());
+  return qs;
+}
+
+async function loadRunInventory() {
+  if (!runId) return;
+  const qs = _buildInvFilterParams();
+  try {
+    const res = await fetch(`/api/runs/${runId}/inventory?${qs.toString()}`);
+    const data = await res.json();
+    if (!res.ok) {
+      $('invFilterErr').textContent = data.error || 'Invalid filter';
+      return;
+    }
+    $('invFilterErr').textContent = '';
+    lastInvData = data;
+    const s = data.summary || {};
+    const flt = data.filtered || {};
+    const files = data.files || [];
+    const matchPending = Number(flt.matching_pending ?? s.pending ?? 0);
+    const matchArtifacts = Number(flt.matching_artifacts ?? 0);
+    const matchTotal = Number(flt.matching_total ?? files.length);
+    $('invCountBadge').textContent = fmtNum(s.to_scan || 0);
+    const pills = [
+      `<span class="pill on">To scan: ${fmtNum(s.to_scan || 0)}</span>`,
+      `<span class="pill">Pending: ${fmtNum(s.pending || 0)}</span>`,
+      `<span class="pill">Total cataloged: ${fmtNum(s.total_files || 0)}</span>`,
+    ];
+    for (const [k, v] of Object.entries(s.by_priority || {})) {
+      const cls = k.startsWith('P0') ? 'err' : k.startsWith('P1') ? 'warn' : '';
+      pills.push(`<span class="pill ${cls}">${esc(k)}: ${fmtNum(v)}</span>`);
+    }
+    if ((s.by_status || {}).skipped_period) {
+      pills.push(`<span class="pill">Outside period: ${fmtNum(s.by_status.skipped_period)}</span>`);
+    }
+    $('invSummaryPills').innerHTML = pills.join('');
+
+    const hasFilters = Boolean(qs.toString());
+    $('invMatchSummary').innerHTML = s.total_files
+      ? `Showing <b>${fmtNum(files.length)}</b> of <b>${fmtNum(matchTotal)}</b> matching row(s) — ` +
+        `<b>${fmtNum(matchPending)}</b> pending file(s) &amp; <b>${fmtNum(matchArtifacts)}</b> artifact(s) ready for AI scan` +
+        (hasFilters ? ' (filtered).' : '.')
+      : 'No files cataloged yet.';
+
+    const isActiveRun = lastState && (lastState.status === 'running' || lastState.status === 'starting');
+    const scanBtn = $('scanFromInvBtn');
+    const canLaunchAi = !isActiveRun && (matchPending > 0 || matchArtifacts > 0);
+    scanBtn.classList.toggle('hidden', !canLaunchAi);
+    scanBtn.innerHTML = `${icon('play')}Start AI Scan (${fmtNum(matchPending)} pending)`;
+
+    // Populate extension dropdown + clickable distribution pills
+    const extSel = $('invExtFilter');
+    const curExt = extSel.value;
+    const byExt = flt.by_ext && Object.keys(flt.by_ext).length ? flt.by_ext : (s.by_ext || {});
+    const allExts = Object.keys(s.by_ext || {});
+    extSel.innerHTML = '<option value="">All extensions</option>' +
+      allExts.map(e => `<option value="${esc(e)}">${esc(e)} (${fmtNum(s.by_ext[e])})</option>`).join('');
+    if (curExt && allExts.includes(curExt)) extSel.value = curExt;
+
+    const topFolders = (flt.top_folders && flt.top_folders.length ? flt.top_folders : (s.top_folders || []));
+    const hasAnalytics = Object.keys(byExt).length > 0 || topFolders.length > 0;
+    $('invAnalytics').classList.toggle('hidden', !hasAnalytics);
+    $('invExtPills').innerHTML = Object.keys(byExt).length
+      ? Object.entries(byExt).map(([ext, cnt]) => {
+          const activeCls = curExt === ext ? 'active' : '';
+          return `<button type="button" class="pill inv-chip ${activeCls}" data-inv-ext="${esc(ext)}">${esc(ext)}: <b>${fmtNum(cnt)}</b></button>`;
+        }).join('')
+      : '<span class="pill">No matching extensions</span>';
+    $('invExtPills').querySelectorAll('[data-inv-ext]').forEach(btn => {
+      btn.onclick = () => {
+        const val = btn.dataset.invExt;
+        $('invExtFilter').value = $('invExtFilter').value === val ? '' : val;
+        loadRunInventory();
+      };
+    });
+
+    $('invTopFolders').innerHTML = topFolders.length
+      ? topFolders.map(tf => {
+          const cls = tf.folder_priority === 0 ? 'err' : tf.folder_priority === 1 ? 'warn' : '';
+          const label = `${tf.share}/${tf.folder === '/' ? '' : tf.folder}`.replace(/\/$/, '');
+          return `<button type="button" class="pill inv-chip ${cls}" data-inv-folder="${esc(tf.folder === '/' ? tf.share : tf.folder)}" title="${esc(tf.host)}/${esc(label)}">${esc(tf.priority_label.split('-')[0])} ${esc(label)} · <b>${fmtNum(tf.files)}</b></button>`;
+        }).join('')
+      : '<span class="pill">No folders yet</span>';
+    $('invTopFolders').querySelectorAll('[data-inv-folder]').forEach(btn => {
+      btn.onclick = () => {
+        const val = btn.dataset.invFolder;
+        $('invSearch').value = $('invSearch').value.trim() === val ? '' : val;
+        loadRunInventory();
+      };
+    });
+
+    const csvQs = qs.toString();
+    $('invCsvBtn').classList.toggle('hidden', !(s.total_files > 0));
+    $('invCsvBtn').href = `/api/runs/${runId}/inventory.csv` + (csvQs ? `?${csvQs}` : '');
+    const tb = $('invTableBody');
+    if (!files.length) {
+      tb.innerHTML = '<tr><td colspan="6" class="empty-row">No matching inventory entries yet.</td></tr>';
+    } else {
+      tb.innerHTML = files.map(f => {
+        const pCls = f.folder_priority === 0 ? 'err' : f.folder_priority === 1 ? 'warn' : '';
+        const stCls = f.status === 'found' ? 'err' : f.status === 'clean' || f.status === 'dedup' ? 'ok' : f.status === 'pending' ? 'on' : '';
+        const sz = f.size >= 1048576 ? (f.size / 1048576).toFixed(1) + ' MiB'
+                 : f.size >= 1024 ? Math.round(f.size / 1024) + ' KiB' : `${f.size} B`;
+        const mod = (f.written || '').slice(0, 10) || '—';
+        return `<tr>
+          <td><span class="pill ${pCls}">${esc(f.priority_label)}</span></td>
+          <td class="mono">${esc(f.host)}/${esc(f.share)}</td>
+          <td class="mono" style="word-break:break-all">${esc(f.path)}</td>
+          <td class="mono">${esc(mod)}</td>
+          <td class="mono">${esc(sz)}</td>
+          <td><span class="pill ${stCls}">${esc(f.status)}</span></td>
+        </tr>`;
+      }).join('');
+    }
+  } catch (e) {}
+}
+
+$('refreshInvBtn').onclick = loadRunInventory;
+$('invStatusFilter').onchange = loadRunInventory;
+$('invPrioFilter').onchange = loadRunInventory;
+$('invMaxPrioFilter').onchange = loadRunInventory;
+$('invExtFilter').onchange = loadRunInventory;
+$('invSearch').oninput = loadRunInventory;
+$('invModAfter').onchange = loadRunInventory;
+$('invModBefore').onchange = loadRunInventory;
+_bindDateCombo('invModAfter', 'invModAfterPicker', loadRunInventory);
+_bindDateCombo('invModBefore', 'invModBeforePicker', loadRunInventory);
+document.querySelectorAll('[data-inv-period-after]').forEach(btn => {
+  btn.onclick = () => {
+    $('invModAfter').value = btn.dataset.invPeriodAfter || '';
+    $('invModBefore').value = btn.dataset.invPeriodBefore || '';
+    _syncDatePicker('invModAfter', 'invModAfterPicker');
+    _syncDatePicker('invModBefore', 'invModBeforePicker');
+    loadRunInventory();
+  };
+});
+
+$('scanFromInvBtn').onclick = () => {
+  if (!runId || !lastInvData) return;
+  const flt = lastInvData.filtered || {};
+  const pending = Number(flt.matching_pending || 0);
+  const arts = Number(flt.matching_artifacts || 0);
+  const modelVal = $('model').value.trim() || 'default';
+  const maxPrio = $('invMaxPrioFilter').value;
+  const exactPrio = $('invPrioFilter').value;
+  const extVal = $('invExtFilter').value;
+  const modA = $('invModAfter').value.trim();
+  const modB = $('invModBefore').value.trim();
+  const qVal = $('invSearch').value.trim();
+  const periodStr = (modA || modB) ? `${modA || '∞'} → ${modB || 'now'}` : 'All dates';
+  const prioStr = exactPrio !== '' ? `P${exactPrio} only` : (maxPrio !== '' ? `P0–P${maxPrio}` : 'All (P0–P3)');
+  openModal(
+    `${icon('play')}Launch AI Scan from Inventory`,
+    `Analyze ${fmtNum(pending)} pending file(s) with AI?`,
+    `<div class="modal-info">` +
+      pairHtml('Pending files', fmtNum(pending), 'cyan') +
+      pairHtml('Pre-flagged artifacts', fmtNum(arts)) +
+      pairHtml('SMB directory walks', '0 (reuses inventory)', 'ok') +
+      pairHtml('Priority filter', prioStr) +
+      pairHtml('Modified period', periodStr) +
+      pairHtml('Extension / search', `${extVal || 'All'} · ${qVal || '—'}`) +
+      pairHtml('LLM Model', modelVal) +
+      pairHtml('PasteGuard', `${$('maskPii').checked ? 'PII ' : ''}${$('maskSecrets').checked ? 'Secrets' : ''}`.trim() || 'OFF') +
+    `</div>`,
+    `Start AI Scan (${fmtNum(pending)})`,
+    async () => {
+      const payload = {
+        filters: {
+          priority: exactPrio,
+          max_priority: maxPrio,
+          ext: extVal,
+          q: qVal,
+          modified_after: modA,
+          modified_before: modB,
+        },
+        model: $('model').value.trim(),
+        api_protocol: $('apiProtocol').value,
+        api_base_url: $('apiBaseUrl').value.trim(),
+        api_key: $('apiKey').value.trim(),
+        llm_proxy: $('llmProxy').value.trim(),
+        goal: $('goal').value.trim(),
+        analysis_mode: $('analysisTriage').checked ? 'stream' : $('analysisMode').value,
+        analysis_triage: $('analysisTriage').checked,
+        max_concurrent_llm: $('maxConcurrentLlm').value || '',
+        mask_pii: $('maskPii').checked,
+        mask_secrets: $('maskSecrets').checked,
+        mask_semantic: $('maskSemantic').checked,
+        use_surrogates: $('useSurrogates').checked,
+        surrogate_style: $('surrogateStyle').value,
+        mask_email_domain: $('emailDomain').value.trim() || 'corp.local',
+        mask_netbios_domain: $('netbiosDomain').value.trim() || 'corp',
+        no_mask_restore: $('noMaskRestore').checked,
+        dedup_content: $('dedupContent').checked,
+        scan_documents: $('scanDocuments').checked,
+        use_playbook: $('usePlaybook').checked,
+        stream: $('streamMode').checked,
+        prompt_cache: $('promptCache').checked,
+        debug: $('debugMode').checked,
+      };
+      const res = await fetch(`/api/runs/${runId}/scan-inventory`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        const j = await res.json();
+        attachRun(j.id);
+      }
+    }
+  );
+};
 
 /* ==================== Resume Dropdown & Run History ==================== */
 async function loadResumeRuns() {
@@ -2348,7 +2855,7 @@ async function loadAllHistory() {
           <span class="tile ${r.resumable ? 'amber' : 'green'}">${icon('folder')}</span>
           <div style="min-width:0">
             <strong class="mono">${esc(name)}</strong>
-            <small>${r.shares_done || 0} share(s) checkpointed · ${esc(updated || 'saved')}</small>
+            <small>${r.shares_done || 0} share(s) checkpointed${r.has_inventory ? ` · ${fmtNum(r.inventory_pending || 0)} pending / ${fmtNum(r.inventory_total || 0)} files` : ''} · ${esc(updated || 'saved')}</small>
           </div>
         </div>
         <div><span class="mini-bar"><i style="width:${pct}%"></i></span><span class="mono" style="font-size:12px">${done}/${total} hosts</span></div>
@@ -2356,12 +2863,22 @@ async function loadAllHistory() {
         <div class="row-actions">
           <button type="button" class="btn sm" data-disk-summary="${idx}">Summary</button>
           ${r.resumable ? `<button type="button" class="btn primary sm" data-resume-dir="${esc(r.run_dir)}">Resume</button>` : ''}
+          ${r.has_inventory && (r.inventory_pending || 0) > 0 ? `<button type="button" class="btn primary sm" data-scan-inv-dir="${esc(r.run_dir)}">AI Scan</button>` : ''}
+          ${r.inventory_csv_url ? `<a class="btn sm" href="${esc(r.inventory_csv_url)}" target="_blank">CSV</a>` : ''}
           ${r.report_url ? `<a class="btn ok sm" href="${esc(r.report_url)}" target="_blank">Open Report</a>` : ''}
         </div>
       </div>`;
     }).join('');
+    dl.querySelectorAll('[data-scan-inv-dir]').forEach(btn => {
+      btn.onclick = () => {
+        setFromInventory(btn.dataset.scanInvDir);
+        switchView('configure');
+        $('username').focus();
+      };
+    });
     dl.querySelectorAll('[data-resume-dir]').forEach(btn => {
       btn.onclick = () => {
+        setFromInventory('');
         $('resumeRun').value = btn.dataset.resumeDir;
         $('resumeHint').classList.remove('hidden');
         updateConfigSummary();
@@ -2400,6 +2917,7 @@ async function loadAllHistory() {
 $('refreshRuns').onclick = loadResumeRuns;
 $('refreshHistoryPageBtn').onclick = loadAllHistory;
 $('resumeRun').onchange = () => {
+  if ($('resumeRun').value) setFromInventory('');
   $('resumeHint').classList.toggle('hidden', !$('resumeRun').value);
   updateConfigSummary();
 };
@@ -2408,6 +2926,7 @@ $('resumeRun').onchange = () => {
 function attachRun(id) {
   runId = id;
   lastState = null;
+  lastInvData = null;
   lastPhaseKey = '';
   visibleCount = 150;
   feedLimit = 40;
@@ -2439,6 +2958,7 @@ $('startBtn').onclick = async () => {
   const params = {
     preset: $('preset').value,
     resume_dir: $('resumeRun').value || '',
+    from_inventory: fromInventoryDir || '',
     goal: $('goal').value.trim(),
     host: $('host').value.trim(),
     dc: $('dc').value.trim(),
@@ -2449,7 +2969,16 @@ $('startBtn').onclick = async () => {
     use_playbook: $('usePlaybook').checked,
     gpo_mode: $('gpoMode').value,
     dedup_content: $('dedupContent').checked,
+    modified_after: $('modifiedAfter').value.trim(),
+    modified_before: $('modifiedBefore').value.trim(),
+    prioritize_folders: $('prioritizeFolders').checked,
     domain_source: $('domainSource').value,
+    transport: $('transport').value,
+    cs_mcp_url: $('csMcpUrl').value.trim(),
+    cs_mcp_token: $('csMcpToken').value.trim(),
+    cs_beacon: $('csBeacon').value.trim(),
+    cs_deadline_minutes: $('csDeadlineMin').value || '',
+    cs_sleep_boost: $('csSleepBoost').value.trim(),
     auth_type: $('authType').value,
     username: $('username').value.trim(),
     domain: $('domain').value.trim(),
@@ -2967,7 +3496,11 @@ async function poll() {
     const dcLabel = c.skip_dc ? `<span class="pill ok">Skip DC</span>` : '';
     const exLabel = (c.exclude_hosts && c.exclude_hosts.length)
       ? `<span class="pill warn">Excluded: ${c.exclude_hosts.length}</span>` : '';
+    const trLabel = c.transport === 'cs-mcp'
+      ? `<span class="pill warn">CS-MCP${c.cs_beacon ? ' · ' + esc(c.cs_beacon) : ''}</span>`
+      : `<span class="pill">SMB (Impacket)</span>`;
     $('ctxLine').innerHTML =
+      trLabel +
       `<span class="pill">${esc(c.auth_type || 'auth')}</span>` +
       `<span class="pill on">${tLabel}</span>` +
       `<span><b>${esc(c.model || 'model')}</b> @ ${esc(c.endpoint || '')}</span>` +
@@ -3024,6 +3557,13 @@ async function poll() {
   $('flagged').textContent = flagged.length
     ? flagged.map(f => `${f.path}\n${f.reason}`).join('\n\n') : '—';
 
+  if (s.has_inventory) {
+    loadRunInventory();
+    if (!active && s.preset === 'inventory' && autoOpenedInvForRun !== runId) {
+      autoOpenedInvForRun = runId;
+      switchDock('inventory');
+    }
+  }
   if (!active && pollTimer) {
     clearInterval(pollTimer);
     pollTimer = null;
@@ -3184,6 +3724,7 @@ let savedTheme = 'dark';
 try { savedTheme = localStorage.getItem('credshrike_theme') || 'dark'; } catch (e) {}
 applyTheme(savedTheme);
 syncPresetUI();
+syncTransportUI();
 syncAuthUI();
 syncProtoUI();
 syncSkipDcUI();

@@ -77,6 +77,7 @@ class RunState:
         self.error: str = ""
         self.created = time.time()
         self.audit_path = ""
+        self.inventory_db_path = ""
         self.context_override: dict | None = None
         self.session: AgentSession | None = None
         self.loop: AgentLoop | None = None
@@ -214,6 +215,9 @@ class RunState:
                 "scope": session.allowed_hosts,
                 "read_gate": session.policy.read_gate,
                 "domain_source": session.domain_source,
+                "transport": str(getattr(session.policy, "transport", "impacket") or "impacket"),
+                "cs_mcp_url": str(getattr(session.policy, "cs_mcp_url", "") or ""),
+                "cs_beacon": str(getattr(session.policy, "cs_beacon", "") or ""),
                 "dc": session.dc,
                 "model": session.policy.model,
                 "endpoint": session.policy.api_base_url or "api.anthropic.com",
@@ -294,6 +298,7 @@ class RunState:
             "report": self.report, "error": self.error,
             "report_html": self.report_html_path or None,
             "audit_path": self.audit_path,
+            "has_inventory": bool(self.inventory_db_path and os.path.isfile(self.inventory_db_path)),
             "budget": session.budget.snapshot() if session else None,
             "budget_off": bool(context and context.get("budget_off")),
             "flagged": session.flagged_files if session else [],
@@ -320,14 +325,50 @@ def _start_run(params: dict) -> str:
 
 def _execute_run(state: RunState) -> None:
     inv_cache = None
+    cs_transport_entry = None
     try:
         state.status = "running"
         params = state.params
 
-        credential = Credential.from_profile(_auth_from_params(params))
-        credential.validate()
         policy = Policy.load(params.get("policy_path") or None)
         _apply_policy_overrides(policy, params)
+
+        # default preset: bare runs (no preset AND no goal) → domain sweep;
+        # normalize old spellings (full/full-domain/snaffler) to canonical.
+        from .agent.cli_agent import (DOMAIN_PRESET, HOST_PRESET,
+                                      INVENTORY_PRESET, normalize_preset)
+        effective_preset = normalize_preset(
+            params.get("preset") or ("" if params.get("goal") else DOMAIN_PRESET))
+
+        # Credential validation: in cs-mcp mode, file enumeration runs in the
+        # Cobalt Strike beacon's own domain context, so Host Sweep / Resume /
+        # explicit-host runs do not require SMB passwords. Domain Sweep still
+        # needs AD credentials to query computer accounts over LDAP/ADWS.
+        auth_cfg = _auth_from_params(params)
+        has_user = bool((auth_cfg.get("username") or "").strip())
+        if policy.transport == "cs-mcp" and not has_user:
+            needs_ad_discovery = (
+                effective_preset == DOMAIN_PRESET
+                and not params.get("resume_dir")
+                and not params.get("from_inventory")
+                and not (params.get("host") or "").strip()
+            )
+            if needs_ad_discovery:
+                raise ValueError(
+                    "cs-mcp domain sweep requires AD credentials for LDAP/ADWS "
+                    "computer discovery — provide AD credentials or switch to "
+                    "Host Sweep with explicit Host(s)."
+                )
+            from .credentials import AuthType
+            credential = Credential(
+                auth_type=AuthType.PASSWORD,
+                username="beacon-context",
+                domain=(auth_cfg.get("domain") or "cs-mcp").strip(),
+                password="",
+            )
+        else:
+            credential = Credential.from_profile(auth_cfg)
+            credential.validate()
 
         # SMB/LDAP/ADWS through the pivot proxy, LLM API calls stay direct
         if policy.socks_proxy:
@@ -350,14 +391,10 @@ def _execute_run(state: RunState) -> None:
                 inv_cache.wipe()
             arm_inventory_cache(inv_cache)
 
-        # default preset: bare runs (no preset AND no goal) → domain sweep;
-        # normalize old spellings (full/full-domain/snaffler) to canonical.
-        # Resolved BEFORE the resume branch: a resumed run carries the same
-        # preset, and the budget defaults must apply to it too.
-        from .agent.cli_agent import (DOMAIN_PRESET, HOST_PRESET,
-                                      normalize_preset)
-        effective_preset = normalize_preset(
-            params.get("preset") or ("" if params.get("goal") else DOMAIN_PRESET))
+        # Arm Cobalt Strike MCP transport when selected (bypasses impacket cache)
+        if policy.transport == "cs-mcp":
+            from .cs_transport import arm_cs_transport
+            cs_transport_entry = arm_cs_transport(policy)
 
         # deterministic sweeps (domain/host): budget caps default OFF — the
         # read scope was the operator's choice, not the model's. Must run
@@ -367,10 +404,19 @@ def _execute_run(state: RunState) -> None:
 
         # Populate redacted run context immediately so domain/host/resume
         # sweeps also show full telemetry in the live monitor.
-        state.preset = effective_preset or ("custom" if params.get("goal") else "domain")
+        state.preset = (
+            "from-inventory" if params.get("from_inventory")
+            else (effective_preset or ("custom" if params.get("goal") else "domain"))
+        )
         host_preview = [h.strip() for h in (params.get("host") or "").split(",") if h.strip()]
         if params.get("resume_dir"):
             state.target = os.path.basename(os.path.normpath(params["resume_dir"]))
+        elif params.get("from_inventory"):
+            src_inv_arg = str(params["from_inventory"])
+            src_base = (os.path.basename(os.path.dirname(src_inv_arg))
+                        if src_inv_arg.lower().endswith(".db")
+                        else os.path.basename(os.path.normpath(src_inv_arg)))
+            state.target = f"inv:{src_base or 'inventory'}"
         elif host_preview:
             state.target = ", ".join(host_preview)
         else:
@@ -382,6 +428,9 @@ def _execute_run(state: RunState) -> None:
             "scope": host_preview,
             "read_gate": policy.read_gate,
             "domain_source": params.get("domain_source") or "auto",
+            "transport": str(getattr(policy, "transport", "impacket") or "impacket"),
+            "cs_mcp_url": str(getattr(policy, "cs_mcp_url", "") or ""),
+            "cs_beacon": str(getattr(policy, "cs_beacon", "") or ""),
             "dc": params.get("dc") or "",
             "model": policy.model,
             "endpoint": policy.api_base_url or (
@@ -402,6 +451,9 @@ def _execute_run(state: RunState) -> None:
             "use_playbook": bool(getattr(policy, "use_playbook", True)),
             "gpo_mode": str(getattr(policy, "gpo_mode", "smart") or "smart"),
             "dedup_content": bool(getattr(policy, "dedup_content", True)),
+            "modified_after": str(getattr(policy, "modified_after", "") or ""),
+            "modified_before": str(getattr(policy, "modified_before", "") or ""),
+            "prioritize_folders": bool(getattr(policy, "prioritize_folders", True)),
             "budget_off": (
                 policy.max_tool_calls == 0
                 and policy.max_total_read_bytes == 0
@@ -442,7 +494,8 @@ def _execute_run(state: RunState) -> None:
                 resume_dir=resume_dir,
                 stop_event=state.stop_event,
                 inherit_manifest=True,
-                metrics_sink=state.record_metric)
+                metrics_sink=state.record_metric,
+                inventory_sink=lambda p: setattr(state, "inventory_db_path", p))
             done = sum(1 for h in summary["hosts"] if h["status"] == "done")
             stopped = bool(summary.get("stopped"))
             prefix = "Paused run" if stopped else "Resumed run"
@@ -454,6 +507,89 @@ def _execute_run(state: RunState) -> None:
             state.resumable = stopped
             state.stopping = False
             state.findings_count = max(state.findings_count, len(summary["merged"]["credentials"]))
+            state.finished_at = time.time()
+            state.phase = "done" if not stopped else state.phase
+            state.status = "stopped" if stopped else "done"
+            return
+
+        # AI sweep directly on top of a pre-built scan_inventory.db (0 SMB dir walks)
+        if params.get("from_inventory"):
+            from .agent.orchestrator import run_domain_sweep
+            inv_filters = dict(params.get("inventory_filters") or {})
+            summary = run_domain_sweep(
+                credential=credential, policy=policy,
+                audit_dir=params.get("audit_dir") or DEFAULT_AUDIT_DIR,
+                dc=params.get("dc") or "",
+                domain_source=params.get("domain_source") or "auto",
+                focus=params.get("goal") or "",
+                max_hosts=int(params["max_hosts"]) if params.get("max_hosts") else None,
+                concurrency=int(params.get("concurrency") or policy.read_threads),
+                client_factory=lambda: (_client_factory() if _client_factory
+                                        else _build_client(params)),
+                echo=state.push, emit=state.push_event,
+                stop_event=state.stop_event,
+                metrics_sink=state.record_metric,
+                inventory_sink=lambda p: setattr(state, "inventory_db_path", p),
+                from_inventory=str(params["from_inventory"]),
+                inventory_filters=inv_filters,
+            )
+            done = sum(1 for h in summary["hosts"] if h["status"] == "done")
+            stopped = bool(summary.get("stopped"))
+            prefix = "Inventory AI scan paused" if stopped else "Inventory AI scan"
+            state.report = (
+                f"{prefix}: {done}/{len(summary['hosts'])} host(s) analyzed, "
+                f"{len(summary['merged']['credentials'])} unique credential(s). "
+                f"Report: {summary['index_html']}"
+            )
+            state.report_html_path = summary["index_html"]
+            state.audit_path = summary["run_dir"]
+            state.resumable = stopped
+            state.stopping = False
+            state.findings_count = max(state.findings_count, len(summary["merged"]["credentials"]))
+            state.finished_at = time.time()
+            state.phase = "done" if not stopped else state.phase
+            state.status = "stopped" if stopped else "done"
+            return
+
+        # 'inventory' preset: walk domain/host(s) and build scan_inventory.db
+        # with ZERO LLM calls and ZERO file content downloads
+        if effective_preset == INVENTORY_PRESET:
+            from .agent.orchestrator import run_domain_sweep
+            from .domain.base import ComputerRecord
+            host_list = [h.strip() for h in (params.get("host") or "").split(",") if h.strip()]
+            src_ov = (
+                (lambda: [ComputerRecord(cn=h.split(".")[0], dns_name=h) for h in host_list])
+                if host_list else None
+            )
+            summary = run_domain_sweep(
+                credential=credential, policy=policy,
+                audit_dir=params.get("audit_dir") or "runs",
+                dc=params.get("dc") or "",
+                domain_source=params.get("domain_source") or "auto",
+                computers_filter=params.get("computers_filter") or "",
+                max_hosts=int(params["max_hosts"]) if params.get("max_hosts") else None,
+                concurrency=int(params.get("concurrency") or policy.read_threads),
+                source_override=src_ov,
+                echo=state.push, emit=state.push_event,
+                stop_event=state.stop_event,
+                metrics_sink=state.record_metric,
+                inventory_only=True,
+                inventory_sink=lambda p: setattr(state, "inventory_db_path", p),
+            )
+            done = sum(1 for h in summary["hosts"] if h["status"] == "done")
+            stopped = bool(summary.get("stopped"))
+            inv_s = summary.get("scan_inventory") or {}
+            prefix = "Inventory paused" if stopped else "Inventory complete"
+            state.report = (
+                f"{prefix} (0 LLM calls): {done}/{len(summary['hosts'])} host(s), "
+                f"{inv_s.get('to_scan', 0)} file(s) queued to scan "
+                f"({inv_s.get('total_files', 0)} total cataloged). "
+                f"SQLite: {inv_s.get('db_path', '')}"
+            )
+            state.report_html_path = summary["index_html"]
+            state.audit_path = summary["run_dir"]
+            state.resumable = stopped
+            state.stopping = False
             state.finished_at = time.time()
             state.phase = "done" if not stopped else state.phase
             state.status = "stopped" if stopped else "done"
@@ -479,7 +615,8 @@ def _execute_run(state: RunState) -> None:
                                         for h in host_list],
                 concurrency=int(params.get("concurrency") or policy.read_threads),
                 stop_event=state.stop_event,
-                metrics_sink=state.record_metric)
+                metrics_sink=state.record_metric,
+                inventory_sink=lambda p: setattr(state, "inventory_db_path", p))
             done = sum(1 for h in summary["hosts"] if h["status"] == "done")
             stopped = bool(summary.get("stopped"))
             prefix = "Paused scan" if stopped else "Full scan"
@@ -512,7 +649,8 @@ def _execute_run(state: RunState) -> None:
                 echo=state.push,
                 emit=state.push_event,
                 stop_event=state.stop_event,
-                metrics_sink=state.record_metric)
+                metrics_sink=state.record_metric,
+                inventory_sink=lambda p: setattr(state, "inventory_db_path", p))
             done = sum(1 for h in summary["hosts"] if h["status"] == "done")
             stopped = bool(summary.get("stopped"))
             prefix = "Domain sweep paused" if stopped else "Domain sweep"
@@ -567,6 +705,12 @@ def _execute_run(state: RunState) -> None:
         if state.session is not None:
             try:
                 state.session.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if cs_transport_entry is not None:
+            try:
+                from .smb_session import disarm_transport
+                disarm_transport(cs_transport_entry)
             except Exception:  # noqa: BLE001
                 pass
         if inv_cache is not None:
@@ -649,13 +793,13 @@ def _auth_from_params(params: dict) -> dict:
 
 
 def _apply_sweep_budget_defaults(policy: Policy, preset: str, params: dict) -> None:
-    """Deterministic sweeps (domain/host): budget caps default OFF (0 =
-    unlimited) — the read scope was the operator's choice, not the model's.
-    Mirrors cli_agent._apply_sweep_budget_defaults. Keys match the
+    """Deterministic sweeps (domain/host/inventory/from_inventory): budget caps
+    default OFF (0 = unlimited) — the read scope was the operator's choice, not
+    the model's. Mirrors cli_agent._apply_sweep_budget_defaults. Keys match the
     limits&budgets form fields (max_total_read_bytes / wall_clock_seconds in
     policy units, already applied by _apply_policy_overrides) so an explicit
     value WINS; agent-driven presets keep the policy defaults."""
-    if preset not in ("domain", "host"):
+    if preset not in ("domain", "host", "inventory") and not params.get("from_inventory"):
         return
     if not params.get("max_tool_calls"):
         policy.max_tool_calls = 0
@@ -736,6 +880,23 @@ def _apply_policy_overrides(policy: Policy, params: dict) -> None:
         policy.llm_proxy = params["llm_proxy"]
     if params.get("socks_proxy"):
         policy.socks_proxy = params["socks_proxy"]
+    if params.get("transport") in ("impacket", "cs-mcp"):
+        policy.transport = params["transport"]
+    if params.get("cs_mcp_url") is not None and str(params.get("cs_mcp_url")).strip():
+        policy.cs_mcp_url = str(params["cs_mcp_url"]).strip()
+    if params.get("cs_mcp_token") is not None and str(params.get("cs_mcp_token")).strip():
+        policy.cs_mcp_token = str(params["cs_mcp_token"]).strip()
+    if params.get("cs_beacon") is not None and str(params.get("cs_beacon")).strip():
+        policy.cs_beacon = str(params["cs_beacon"]).strip()
+    if params.get("cs_deadline_minutes"):
+        try:
+            mins = float(params["cs_deadline_minutes"])
+            if mins > 0:
+                policy.cs_deadline_minutes = mins
+        except (TypeError, ValueError):
+            pass
+    if params.get("cs_sleep_boost") is not None and str(params.get("cs_sleep_boost")).strip():
+        policy.cs_sleep_boost = str(params["cs_sleep_boost"]).strip()
     if params.get("mask_netbios_domain"):
         policy.mask_netbios_domain = params["mask_netbios_domain"]
     if params.get("mask_semantic_model"):
@@ -768,6 +929,20 @@ def _apply_policy_overrides(policy: Policy, params: dict) -> None:
         policy.gpo_mode = params["gpo_mode"]
     if "dedup_content" in params:
         policy.dedup_content = bool(params["dedup_content"])
+    if params.get("modified_after") is not None:
+        val = str(params.get("modified_after") or "").strip()
+        if val:
+            from .scan_inventory import parse_date_bound
+            parse_date_bound(val)  # fail fast on malformed date strings
+        policy.modified_after = val
+    if params.get("modified_before") is not None:
+        val = str(params.get("modified_before") or "").strip()
+        if val:
+            from .scan_inventory import parse_date_bound
+            parse_date_bound(val, end_of_day=True)
+        policy.modified_before = val
+    if "prioritize_folders" in params:
+        policy.prioritize_folders = bool(params["prioritize_folders"])
     if params.get("skip_exts"):
         raw = str(params["skip_exts"]).strip().lower()
         if raw == "none":
@@ -867,6 +1042,31 @@ def runs_history():
             f"/api/history/{run_name}/{report_file}"
             if report_file and _safe_run_name(run_name) else ""
         )
+        inv_db = os.path.join(rdir, "scan_inventory.db")
+        entry["has_inventory"] = os.path.isfile(inv_db)
+        entry["inventory_url"] = (
+            f"/api/history/{run_name}/inventory"
+            if entry["has_inventory"] and _safe_run_name(run_name) else ""
+        )
+        entry["inventory_csv_url"] = (
+            f"/api/history/{run_name}/inventory.csv"
+            if entry["has_inventory"] and _safe_run_name(run_name) else ""
+        )
+        if entry["has_inventory"]:
+            try:
+                from .scan_inventory import ScanInventory
+                _inv = ScanInventory(inv_db)
+                try:
+                    _s = _inv.summary()
+                    entry["inventory_total"] = _s.get("total_files", 0)
+                    entry["inventory_pending"] = _s.get("pending", 0)
+                    entry["inventory_to_scan"] = _s.get("to_scan", 0)
+                finally:
+                    _inv.close()
+            except Exception:  # noqa: BLE001
+                entry["inventory_total"] = 0
+                entry["inventory_pending"] = 0
+                entry["inventory_to_scan"] = 0
     return jsonify({"runs": runs})
 
 
@@ -1096,6 +1296,189 @@ def report_html(run_id):
         return jsonify({"error": "no report yet"}), 404
     with open(state.report_html_path, "r", encoding="utf-8") as fh:
         return Response(fh.read(), mimetype="text/html")
+
+
+def _parse_inventory_query_args(args) -> dict:
+    prio_raw = (args.get("priority") or "").strip()
+    max_prio_raw = (args.get("max_priority") or "").strip()
+    return {
+        "status": (args.get("status") or "").strip(),
+        "priority": int(prio_raw) if prio_raw.isdigit() else None,
+        "max_priority": int(max_prio_raw) if max_prio_raw.isdigit() else None,
+        "ext": (args.get("ext") or "").strip(),
+        "host": (args.get("host") or "").strip(),
+        "share": (args.get("share") or "").strip(),
+        "q": (args.get("q") or "").strip(),
+        "modified_after": (args.get("modified_after") or "").strip(),
+        "modified_before": (args.get("modified_before") or "").strip(),
+    }
+
+
+@app.route("/api/runs/<run_id>/inventory")
+def run_inventory_json(run_id):
+    state = RUNS.get(run_id)
+    if state is None:
+        return jsonify({"error": "unknown run"}), 404
+    db_path = state.inventory_db_path
+    if not db_path or not os.path.isfile(db_path):
+        empty = {"total_files": 0, "to_scan": 0, "pending": 0, "by_status": {},
+                 "by_priority": {}, "by_ext": {}, "by_host": {}, "top_folders": []}
+        return jsonify({
+            "summary": empty,
+            "filtered": {"matching_total": 0, "matching_pending": 0, "matching_artifacts": 0,
+                         "by_status": {}, "by_priority": {}, "by_ext": {}, "by_host": {},
+                         "top_folders": []},
+            "files": [],
+        })
+    from .scan_inventory import ScanInventory
+    inv = ScanInventory(db_path)
+    try:
+        flt = _parse_inventory_query_args(request.args)
+        try:
+            files = inv.query(
+                **flt,
+                limit=int(request.args.get("limit", "200") or 200),
+                offset=int(request.args.get("offset", "0") or 0),
+            )
+            filtered = inv.filtered_summary(**flt)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify({"summary": inv.summary(), "filtered": filtered, "files": files})
+    finally:
+        inv.close()
+
+
+@app.route("/api/runs/<run_id>/scan-inventory", methods=["POST"])
+def scan_from_run_inventory(run_id):
+    """One-click AI scan directly on top of an existing run's scan_inventory.db
+    (0 SMB directory walks), reusing its in-memory credentials/transport while
+    applying any active inventory filters and Configure-form LLM overrides."""
+    state = RUNS.get(run_id)
+    if state is None:
+        return jsonify({"error": "unknown run"}), 404
+    if state.status in ("starting", "running"):
+        return jsonify({"error": "inventory run is still active"}), 409
+    db_path = state.inventory_db_path
+    if not db_path or not os.path.isfile(db_path):
+        return jsonify({"error": "run has no scan_inventory.db"}), 400
+    body = request.get_json(force=True, silent=True) or {}
+    raw_flt = body.get("filters") if isinstance(body.get("filters"), dict) else body
+    inv_filters: dict = {}
+    if raw_flt.get("max_priority") is not None and str(raw_flt.get("max_priority")).strip() != "":
+        inv_filters["max_priority"] = int(raw_flt["max_priority"])
+    if raw_flt.get("priority") is not None and str(raw_flt.get("priority")).strip() != "":
+        inv_filters["priority"] = int(raw_flt["priority"])
+    for key in ("ext", "host", "share", "q", "modified_after", "modified_before"):
+        val = str(raw_flt.get(key) or "").strip()
+        if val:
+            inv_filters[key] = val
+    # Validate period bounds eagerly before launching background thread
+    if inv_filters.get("modified_after") or inv_filters.get("modified_before"):
+        from .scan_inventory import parse_period_bounds
+        try:
+            parse_period_bounds(
+                inv_filters.get("modified_after", ""),
+                inv_filters.get("modified_before", ""),
+            )
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+
+    new_params = dict(state.params)
+    new_params.pop("resume_dir", None)
+    new_params["preset"] = "domain"
+    new_params["from_inventory"] = db_path
+    new_params["inventory_filters"] = inv_filters
+    # Allow overriding LLM / masking / analysis settings from the current UI form
+    for k in (
+        "model", "api_protocol", "api_base_url", "api_key", "llm_proxy",
+        "goal", "analysis_mode", "analysis_triage", "max_concurrent_llm",
+        "mask_pii", "mask_secrets", "mask_semantic", "use_surrogates",
+        "surrogate_style", "mask_email_domain", "mask_netbios_domain",
+        "no_mask_restore", "dedup_content", "scan_documents", "use_playbook",
+        "stream", "prompt_cache", "debug",
+    ):
+        if k in body and body[k] not in (None, ""):
+            new_params[k] = body[k]
+        elif k in body and isinstance(body[k], bool):
+            new_params[k] = body[k]
+    new_id = _start_run(new_params)
+    return jsonify({"id": new_id})
+
+
+@app.route("/api/runs/<run_id>/inventory.csv")
+def run_inventory_csv(run_id):
+    state = RUNS.get(run_id)
+    if state is None:
+        return jsonify({"error": "unknown run"}), 404
+    db_path = state.inventory_db_path
+    if not db_path or not os.path.isfile(db_path):
+        return jsonify({"error": "no inventory yet"}), 404
+    from .scan_inventory import ScanInventory
+    inv = ScanInventory(db_path)
+    try:
+        flt = _parse_inventory_query_args(request.args)
+        try:
+            csv_text = inv.export_csv(**flt)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+    finally:
+        inv.close()
+    return Response(
+        csv_text,
+        mimetype="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename=scan_inventory_{run_id}.csv"},
+    )
+
+
+@app.route("/api/history/<run_name>/inventory")
+def history_inventory_json(run_name):
+    if not _safe_run_name(run_name):
+        return jsonify({"error": "invalid run name"}), 400
+    base = os.path.abspath(DEFAULT_AUDIT_DIR)
+    target = os.path.abspath(os.path.join(base, run_name, "scan_inventory.db"))
+    if not target.startswith(base + os.sep) or not os.path.isfile(target):
+        return jsonify({"error": "not found"}), 404
+    from .scan_inventory import ScanInventory
+    inv = ScanInventory(target)
+    try:
+        flt = _parse_inventory_query_args(request.args)
+        try:
+            files = inv.query(
+                **flt,
+                limit=int(request.args.get("limit", "200") or 200),
+                offset=int(request.args.get("offset", "0") or 0),
+            )
+            filtered = inv.filtered_summary(**flt)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify({"summary": inv.summary(), "filtered": filtered, "files": files})
+    finally:
+        inv.close()
+
+
+@app.route("/api/history/<run_name>/inventory.csv")
+def history_inventory_csv(run_name):
+    if not _safe_run_name(run_name):
+        return jsonify({"error": "invalid run name"}), 400
+    base = os.path.abspath(DEFAULT_AUDIT_DIR)
+    target = os.path.abspath(os.path.join(base, run_name, "scan_inventory.db"))
+    if not target.startswith(base + os.sep) or not os.path.isfile(target):
+        return jsonify({"error": "not found"}), 404
+    from .scan_inventory import ScanInventory
+    inv = ScanInventory(target)
+    try:
+        flt = _parse_inventory_query_args(request.args)
+        try:
+            csv_text = inv.export_csv(**flt)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+    finally:
+        inv.close()
+    return Response(
+        csv_text,
+        mimetype="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename=scan_inventory_{run_name}.csv"},
+    )
 
 
 @app.route("/api/runs/<run_id>/<path:filename>")

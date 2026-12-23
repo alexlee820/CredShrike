@@ -36,6 +36,7 @@ FINGERPRINT_POLICY_KEYS = (
     "analysis_mode", "analysis_triage", "analysis_group_files",
     "dump_depth", "dump_per_file_bytes", "dump_max_files", "dump_skip_exts",
     "exclude_hosts", "skip_dc", "scan_documents", "gpo_mode",
+    "modified_after", "modified_before", "prioritize_folders",
 )
 
 

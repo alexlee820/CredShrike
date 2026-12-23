@@ -479,27 +479,39 @@ def active_inventory_cache():
         return _ACTIVE_CACHE[-1] if _ACTIVE_CACHE else None
 
 
-def arm_transport(provider, closer=None) -> None:
+def arm_transport(provider, closer=None):
     """Make create_smb_session build transports from ``provider(host)``.
 
     The provider returns an EnumerationTransport; ``closer`` (if given) is
-    called on disarm so the backend can tear down its connections."""
-    _TRANSPORT_STACK.append((provider, closer))
+    called on disarm so the backend can tear down its connections. Returns
+    the stacked entry token so callers can disarm safely by identity."""
+    entry = (provider, closer)
+    with _CACHE_STACK_LOCK:
+        _TRANSPORT_STACK.append(entry)
+    return entry
 
 
-def disarm_transport() -> None:
-    """Pop the innermost transport provider, closing its backend."""
-    if _TRANSPORT_STACK:
-        _provider, closer = _TRANSPORT_STACK.pop()
-        if closer is not None:
-            try:
-                closer()
-            except Exception:  # noqa: BLE001
-                pass
+def disarm_transport(entry=None) -> None:
+    """Pop the matching transport provider (or innermost), closing its backend."""
+    closer = None
+    with _CACHE_STACK_LOCK:
+        if entry is not None:
+            for idx in range(len(_TRANSPORT_STACK) - 1, -1, -1):
+                if _TRANSPORT_STACK[idx] is entry:
+                    _provider, closer = _TRANSPORT_STACK.pop(idx)
+                    break
+        elif _TRANSPORT_STACK:
+            _provider, closer = _TRANSPORT_STACK.pop()
+    if closer is not None:
+        try:
+            closer()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def active_transport_provider():
-    return _TRANSPORT_STACK[-1][0] if _TRANSPORT_STACK else None
+    with _CACHE_STACK_LOCK:
+        return _TRANSPORT_STACK[-1][0] if _TRANSPORT_STACK else None
 
 
 def create_smb_session(credential, host, port: int = 445, timeout: int = 30,

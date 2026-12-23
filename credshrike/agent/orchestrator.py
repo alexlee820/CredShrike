@@ -180,24 +180,40 @@ def _walk_share_files(smb_session, share_name: str, depth: int,
                        seed_frontier=None,
                        walk_state: Optional[dict] = None,
                        gpo_mode: str = "smart",
-                       has_netlogon: bool = False) -> tuple[list[dict], int, list[dict]]:
+                       has_netlogon: bool = False,
+                       modified_after: str = "",
+                       modified_before: str = "",
+                       prioritize_folders: bool = True,
+                       on_skipped: Optional[Callable[[dict], None]] = None) -> tuple[list[dict], int, list[dict]]:
     """Phase 1: walk directory tree using PARALLEL BFS. All directories at the
     same level are listed concurrently.
 
     Supports graceful pause/resume via ``stop_event``, ``seed_seen_dirs``,
     ``seed_frontier``, and ``walk_state`` so an interrupted share resumes from
-    the exact un-expanded folder frontier without re-walking old directories."""
+    the exact un-expanded folder frontier without re-walking old directories.
+    When ``prioritize_folders`` is True, directories at each BFS level are
+    ordered by risk priority (P0-Critical -> P1-High -> P2-Normal -> P3-Low).
+    """
     from concurrent.futures import ThreadPoolExecutor, as_completed
+    from ..scan_inventory import (file_matches_modified_period,
+                                  folder_priority_score)
 
     skip = skip_exts if skip_exts is not None else DEFAULT_SKIP_EXTENSIONS
     files: list[dict] = []
     skipped: list[dict] = []
+    period_skipped = 0
     seen_dirs: set[str] = set(seed_seen_dirs or ())
     dirs_walked = 0
     batched = hasattr(smb_session, "submit_list_dir")
+    has_period = bool((modified_after or "").strip() or (modified_before or "").strip())
 
     def _stopped() -> bool:
         return stop_event is not None and stop_event.is_set()
+
+    def _sort_level(items: list[tuple[str, int]]) -> list[tuple[str, int]]:
+        if not prioritize_folders or len(items) <= 1:
+            return items
+        return sorted(items, key=lambda x: (folder_priority_score(x[0]), x[1], x[0].lower()))
 
     def _sync_state(frontier_items: list[tuple[str, int]], done_flag: bool) -> None:
         if walk_state is not None:
@@ -209,7 +225,10 @@ def _walk_share_files(smb_session, share_name: str, depth: int,
                 next_level: list[tuple[str, int]]) -> None:
         """Filter one listing into files/skipped/next_level (shared by both
         listing modes so their semantics can never drift apart)."""
-        echo(f"  ⋮ walk {res_path or '/'}")
+        nonlocal period_skipped
+        dir_prio = folder_priority_score(res_path)
+        prio_tag = f" [P{dir_prio}]" if prioritize_folders and dir_prio <= 1 else ""
+        echo(f"  ⋮ walk {res_path or '/'}{prio_tag}")
         for entry in listing.get("entries", [])[:1000]:
             if len(files) >= max_files:
                 break
@@ -228,10 +247,28 @@ def _walk_share_files(smb_session, share_name: str, depth: int,
                     next_level.append((child, level + 1))
             elif not entry.get("is_dir"):
                 ext = "." + name.rsplit(".", 1)[-1].lower() if "." in name else ""
+                written = entry.get("written") or ""
                 if ext in skip:
-                    skipped.append({"path": child, "size": entry.get("size", 0), "ext": ext})
+                    sk = {"path": child, "size": entry.get("size", 0), "ext": ext,
+                          "written": written, "priority": dir_prio, "kind": "skipped_ext"}
+                    skipped.append(sk)
+                    if on_skipped is not None:
+                        on_skipped(sk)
                 else:
-                    entry_dict = {"path": child, "size": entry.get("size", 0)}
+                    if has_period:
+                        ok_period, period_reason = file_matches_modified_period(
+                            written, after=modified_after, before=modified_before)
+                        if not ok_period:
+                            period_skipped += 1
+                            sk = {"path": child, "size": entry.get("size", 0), "ext": ext,
+                                  "written": written, "priority": dir_prio,
+                                  "kind": "skipped_period", "reason": period_reason}
+                            skipped.append(sk)
+                            if on_skipped is not None:
+                                on_skipped(sk)
+                            continue
+                    entry_dict = {"path": child, "size": entry.get("size", 0),
+                                  "written": written, "priority": dir_prio}
                     files.append(entry_dict)
                     if on_file is not None:
                         on_file(entry_dict)
@@ -252,21 +289,24 @@ def _walk_share_files(smb_session, share_name: str, depth: int,
 
     # BFS level by level (seeded from checkpoint frontier if resuming)
     if seed_frontier is not None:
-        current_level: list[tuple[str, int]] = [
+        current_level: list[tuple[str, int]] = _sort_level([
             (str(item[0]), int(item[1])) for item in seed_frontier
             if str(item[0]) not in seen_dirs
-        ]
+        ])
     else:
         current_level = [("", 0)] if "" not in seen_dirs else []
     _sync_state(current_level, not current_level)
 
     while current_level and len(files) < max_files and not _stopped():
+        current_level = _sort_level(current_level)
         next_level: list[tuple[str, int]] = []
         unprocessed: list[tuple[str, int]] = []
+        deferred: list[tuple[str, int]] = []
 
         if batched:
+            batch_level = current_level
             tickets = {}
-            for d, lvl in current_level:
+            for d, lvl in batch_level:
                 if _stopped():
                     unprocessed.append((d, lvl))
                     continue
@@ -280,7 +320,11 @@ def _walk_share_files(smb_session, share_name: str, depth: int,
                     time.sleep(min(0.2, getattr(smb_session, "poll_interval", 0.5) or 0.5))
             if tickets:
                 unprocessed.extend(tickets.values())
-            for (dir_path, level), res in results.items():
+            for key in batch_level:
+                if key not in results:
+                    continue
+                dir_path, level = key
+                res = results[key]
                 if dir_path in seen_dirs:
                     continue
                 seen_dirs.add(dir_path)
@@ -291,20 +335,35 @@ def _walk_share_files(smb_session, share_name: str, depth: int,
                     continue
                 _ingest(dir_path, res, level, next_level)
         else:
-            use_pool = walk_threads > 1 and len(current_level) > 1 and conn_pool
+            # Priority-first subtree expansion: expand ALL directories in the
+            # highest-priority tier currently in the frontier (e.g. P0 and its
+            # P0 children) before touching lower-priority tiers like Archive.
+            if prioritize_folders:
+                best_prio = folder_priority_score(current_level[0][0])
+                batch_level = [x for x in current_level if folder_priority_score(x[0]) == best_prio]
+                deferred = [x for x in current_level if folder_priority_score(x[0]) != best_prio]
+            else:
+                batch_level = current_level
+            pool_size = (getattr(conn_pool, "qsize", lambda: walk_threads)()
+                         if conn_pool is not None else 0)
+            use_pool = walk_threads > 1 and len(batch_level) > 1 and conn_pool is not None and pool_size > 1
             if use_pool:
-                with ThreadPoolExecutor(max_workers=min(walk_threads, len(current_level))) as pool:
-                    futures = {pool.submit(_list_one_dir, d): (d, lvl) for d, lvl in current_level}
+                with ThreadPoolExecutor(max_workers=min(walk_threads, len(batch_level), pool_size)) as pool:
+                    futures = {pool.submit(_list_one_dir, d): (d, lvl) for d, lvl in batch_level}
                     results = {futures[f]: f.result() for f in as_completed(futures)}
             else:
                 results = {}
-                for idx, (d, lvl) in enumerate(current_level):
+                for idx, (d, lvl) in enumerate(batch_level):
                     if _stopped():
-                        unprocessed.extend(current_level[idx:])
+                        unprocessed.extend(batch_level[idx:])
                         break
                     results[(d, lvl)] = _list_one_dir(d)
 
-            for (dir_path, level), (res_path, listing, err) in results.items():
+            for key in batch_level:
+                if key not in results:
+                    continue
+                dir_path, level = key
+                res_path, listing, err = results[key]
                 if err == "__STOPPED__":
                     unprocessed.append((dir_path, level))
                     continue
@@ -316,7 +375,14 @@ def _walk_share_files(smb_session, share_name: str, depth: int,
                     echo(f"  ! walk_error: {res_path or '/'} — {err}")
                     continue
                 _ingest(res_path, listing, level, next_level)
-        current_level = unprocessed + [x for x in next_level if x[0] not in seen_dirs]
+        # Deduplicate frontier while keeping unseen directories in priority order
+        merged_frontier: list[tuple[str, int]] = []
+        queued_paths: set[str] = set()
+        for item in unprocessed + deferred + next_level:
+            if item[0] not in seen_dirs and item[0] not in queued_paths:
+                queued_paths.add(item[0])
+                merged_frontier.append(item)
+        current_level = _sort_level(merged_frontier)
         _sync_state(current_level, False)
 
     walk_finished = (not _stopped()) and (not current_level or len(files) >= max_files)
@@ -324,8 +390,9 @@ def _walk_share_files(smb_session, share_name: str, depth: int,
     if _stopped():
         echo(f"  ⋮ walk paused: {dirs_walked} dirs walked, {len(current_level)} dir(s) saved in frontier")
     else:
+        period_note = f", {period_skipped} outside period" if period_skipped else ""
         echo(f"  ⋮ walk done: {dirs_walked} dirs, {len(files)} to read, "
-             f"{len(skipped)} skipped (ext)")
+             f"{len(skipped) - period_skipped} skipped (ext){period_note}")
     return files, dirs_walked, skipped
 
 
@@ -346,10 +413,12 @@ def _close_pool(pool, original_session):
 
 def _dump_single_share(session, host: str, share_name: str,
                         policy: Policy, echo,
-                        read_threads: int = 10) -> tuple[list[dict], dict, list[str]]:
-    """Dump ONE share: Phase 1 walks directory tree (parallel BFS), Phase 2
-    reads all files concurrently (ThreadPool). Both phases share a connection
-    pool (one SMB connection per thread — SMB is not thread-safe).
+                        read_threads: int = 10,
+                        preseeded_files: Optional[list[dict]] = None) -> tuple[list[dict], dict, list[str]]:
+    """Dump ONE share: Phase 1 walks directory tree (parallel BFS) — or uses
+    ``preseeded_files`` directly when running from an existing inventory — and
+    Phase 2 reads all files concurrently (ThreadPool). Both phases share a
+    connection pool (one SMB connection per thread — SMB is not thread-safe).
 
     Returns (file_entries, stats, skipped_files) where each entry carries its
     own content — the CALLER decides how to render/split them across context
@@ -375,13 +444,22 @@ def _dump_single_share(session, host: str, share_name: str,
     else:
         echo(f"  ⋮ {smb_pool.qsize()} SMB connection(s) in pool")
 
-    # Phase 1: walk directory tree (parallel BFS — dirs at same level listed concurrently)
-    echo(f"[share] {host}/{share_name}: walking directory tree...")
-    file_list, dirs_walked, skipped_files = _walk_share_files(
-        session.smb(host), share_name,
-        policy.dump_depth, policy.dump_max_files, echo,
-        skip_exts=set(policy.dump_skip_exts),
-        conn_pool=smb_pool, walk_threads=n_threads)
+    # Phase 1: walk directory tree (or consume pre-inventoried files with 0 walks)
+    if preseeded_files is not None:
+        file_list = [dict(f) for f in preseeded_files]
+        dirs_walked = 0
+        skipped_files = []
+        echo(f"[share] {host}/{share_name}: using {len(file_list)} pre-inventoried file(s) (0 SMB dir walks)")
+    else:
+        echo(f"[share] {host}/{share_name}: walking directory tree...")
+        file_list, dirs_walked, skipped_files = _walk_share_files(
+            session.smb(host), share_name,
+            policy.dump_depth, policy.dump_max_files, echo,
+            skip_exts=set(policy.dump_skip_exts),
+            conn_pool=smb_pool, walk_threads=n_threads,
+            modified_after=str(getattr(policy, "modified_after", "") or ""),
+            modified_before=str(getattr(policy, "modified_before", "") or ""),
+            prioritize_folders=bool(getattr(policy, "prioritize_folders", True)))
     if not file_list:
         stats = {"dirs_walked": dirs_walked, "files_seen": 0, "files_dumped": 0,
                  "bytes_read": 0, "errors": 0, "files_skipped_ext": len(skipped_files)}
@@ -835,12 +913,212 @@ def merge_findings(all_findings: list[dict]) -> dict:
     return {"credentials": list(credentials.values()), "other": other}
 
 
+def _sweep_one_host_inventory(entry, host, policy, dumpable, session, audit,
+                              echo, emit=None, computers=None,
+                              stop_event: Optional[threading.Event] = None,
+                              metrics_sink=None, scan_inventory=None):
+    """Inventory-only mode (0 LLM calls, 0 file content downloads): walk every
+    non-special share, apply GPO/period/triage rules, and catalog all candidate
+    files into ``scan_inventory``."""
+    from ..patterns import (DISCARD_EXTS, sysvol_gpo_file_skip_reason,
+                            triage as snaffler_triage)
+    from ..experience import load_active_playbook
+
+    use_triage = bool(getattr(policy, "analysis_triage", True))
+    gpo_mode = str(getattr(policy, "gpo_mode", "smart") or "smart").lower()
+    mod_after = str(getattr(policy, "modified_after", "") or "")
+    mod_before = str(getattr(policy, "modified_before", "") or "")
+    prio_on = bool(getattr(policy, "prioritize_folders", True))
+    has_netlogon = any((s.get("name") or "").strip().lower() == "netlogon" for s in dumpable)
+    playbook = load_active_playbook(policy, domain=session.credential.domain or "")
+    pb_discards = playbook.approved_discard_names() if playbook else None
+    pb_relays = playbook.extra_relay_exts if playbook else None
+
+    all_reports: list[str] = []
+    all_artifacts: list[dict] = []
+    all_known_fps: list[dict] = []
+    total_dump_stats = {"dirs_walked": 0, "files_seen": 0, "files_dumped": 0,
+                        "bytes_read": 0, "errors": 0,
+                        "matched_ext_files": 0, "dedup_hits": 0, "gpo_skipped": 0}
+    host_ext_counts: dict[str, int] = {}
+    any_paused = False
+
+    def _say(ch, msg, sh=""):
+        if emit is not None:
+            emit(ch, msg, sh)
+        else:
+            echo(msg)
+
+    for share_info in dumpable:
+        if stop_event is not None and stop_event.is_set():
+            any_paused = True
+            break
+        share_name = share_info["name"]
+        share_to_scan = 0
+        share_artifacts = 0
+        share_gpo = 0
+
+        def _on_skipped(sk, _sh=share_name):
+            if scan_inventory is not None and sk.get("kind") == "skipped_period":
+                scan_inventory.record_file(
+                    host, _sh, sk["path"], size=sk.get("size", 0),
+                    written=sk.get("written", ""),
+                    folder_priority=sk.get("priority"),
+                    triage_kind="period", status="skipped_period",
+                    note=sk.get("reason", ""),
+                )
+
+        def _on_file(f, _sh=share_name):
+            nonlocal share_to_scan, share_artifacts, share_gpo
+            g_reason = sysvol_gpo_file_skip_reason(_sh, f["path"], gpo_mode=gpo_mode)
+            if g_reason:
+                share_gpo += 1
+                total_dump_stats["gpo_skipped"] += 1
+                if metrics_sink is not None:
+                    try:
+                        metrics_sink("gpo_skipped", "1")
+                    except Exception:  # noqa: BLE001
+                        pass
+                if scan_inventory is not None:
+                    scan_inventory.record_file(
+                        host, _sh, f["path"], size=f.get("size", 0),
+                        written=f.get("written", ""),
+                        folder_priority=f.get("priority"),
+                        triage_kind="gpo", status="skipped_gpo", note=g_reason,
+                    )
+                return
+
+            name = f["path"].replace("\\", "/").rsplit("/", 1)[-1].lower()
+            ext = ("." + name.rsplit(".", 1)[-1]) if "." in name else "(no ext)"
+            if not use_triage:
+                share_to_scan += 1
+                total_dump_stats["matched_ext_files"] += 1
+                host_ext_counts[ext] = host_ext_counts.get(ext, 0) + 1
+                if metrics_sink is not None:
+                    try:
+                        metrics_sink("matched", ext)
+                    except Exception:  # noqa: BLE001
+                        pass
+                if scan_inventory is not None:
+                    scan_inventory.record_file(
+                        host, _sh, f["path"], size=f.get("size", 0),
+                        written=f.get("written", ""),
+                        folder_priority=f.get("priority"),
+                        triage_kind="relay", status="pending",
+                    )
+                return
+
+            verdict = snaffler_triage(
+                f["path"],
+                scan_documents=bool(getattr(policy, "scan_documents", True)),
+                extra_discard_names=pb_discards,
+                extra_relay_exts=pb_relays,
+            )
+            kind = verdict["kind"]
+            if kind == "relay" or (kind == "artifact" and verdict.get("read")):
+                share_to_scan += 1
+                total_dump_stats["matched_ext_files"] += 1
+                host_ext_counts[ext] = host_ext_counts.get(ext, 0) + 1
+                if metrics_sink is not None:
+                    try:
+                        metrics_sink("matched", ext)
+                    except Exception:  # noqa: BLE001
+                        pass
+                if scan_inventory is not None:
+                    scan_inventory.record_file(
+                        host, _sh, f["path"], size=f.get("size", 0),
+                        written=f.get("written", ""),
+                        folder_priority=f.get("priority"),
+                        triage_kind="relay", status="pending",
+                    )
+            elif kind in ("artifact", "green"):
+                share_artifacts += 1
+                total_dump_stats["matched_ext_files"] += 1
+                host_ext_counts[ext] = host_ext_counts.get(ext, 0) + 1
+                all_artifacts.append({
+                    "host": host, "share": _sh, "path": f["path"],
+                    "size": f.get("size", 0),
+                    "tier": verdict.get("tier", "green"),
+                    "reason": verdict.get("reason", ""),
+                })
+                if metrics_sink is not None:
+                    try:
+                        metrics_sink("matched", ext)
+                        metrics_sink("artifact", "1")
+                    except Exception:  # noqa: BLE001
+                        pass
+                if scan_inventory is not None:
+                    scan_inventory.record_file(
+                        host, _sh, f["path"], size=f.get("size", 0),
+                        written=f.get("written", ""),
+                        folder_priority=f.get("priority"),
+                        triage_kind="artifact", status="artifact",
+                        note=verdict.get("reason", ""),
+                    )
+            elif kind == "discard":
+                all_known_fps.append({
+                    "path": f["path"], "host": host, "share": _sh,
+                    "reason": verdict.get("reason", ""),
+                })
+
+        pool = session.get_read_pool(host)
+        files, dirs, skipped = _walk_share_files(
+            session.smb(host), share_name,
+            policy.dump_depth, policy.dump_max_files,
+            lambda line, _sh=share_name: _say("walk", line, _sh),
+            skip_exts=DISCARD_EXTS if use_triage else set(policy.dump_skip_exts),
+            conn_pool=pool, walk_threads=session.read_threads,
+            on_file=_on_file,
+            on_skipped=_on_skipped,
+            stop_event=stop_event,
+            gpo_mode=gpo_mode,
+            has_netlogon=has_netlogon,
+            modified_after=mod_after,
+            modified_before=mod_before,
+            prioritize_folders=prio_on,
+        )
+        if scan_inventory is not None:
+            scan_inventory.flush()
+        total_dump_stats["dirs_walked"] += dirs
+        total_dump_stats["files_seen"] += len(files) + len(skipped)
+        if skipped and metrics_sink is not None:
+            try:
+                metrics_sink("skipped_ext", str(len(skipped)))
+            except Exception:  # noqa: BLE001
+                pass
+        entry.setdefault("shares_done", []).append(share_name)
+        _say("system",
+             f"[inventory] {host}/{share_name}: {share_to_scan} file(s) to scan, "
+             f"{share_artifacts} artifact(s), {len(skipped)} skipped ({dirs} dirs)",
+             share_name)
+        all_reports.append(
+            f"### {share_name} (Inventory Only — 0 LLM calls)\n"
+            f"- Directories walked: {dirs}\n"
+            f"- Candidate files to scan: {share_to_scan}\n"
+            f"- Artifacts flagged unread: {share_artifacts}\n"
+            f"- Skipped (ext/period/GPO): {len(skipped) + share_gpo}"
+        )
+
+    total_dump_stats["ext_counts"] = host_ext_counts
+    _finish_host_report(
+        entry, host, session, audit, policy,
+        all_findings=[], all_reports=all_reports, all_skipped=[],
+        masked_entities={}, total_dump_stats=total_dump_stats, echo=echo,
+        domain_computers=computers, artifacts=all_artifacts,
+        known_fps=all_known_fps,
+        paused=any_paused or (stop_event is not None and stop_event.is_set()),
+    )
+
+
 def _sweep_one_host(entry: dict, host: str, run_dir: str, credential: Credential,
                     policy: Policy, dc: str, domain_source: str, computers: list,
                     client_factory, echo, read_threads: int = 10,
                     emit=None, state_store=None, focus: str = "",
                     stop_event: Optional[threading.Event] = None,
-                    dedup_cache=None, metrics_sink=None) -> None:
+                    dedup_cache=None, metrics_sink=None,
+                    scan_inventory=None, inventory_only: bool = False,
+                    host_plan: Optional[dict] = None,
+                    source_inventory=None) -> None:
     """Sweep ONE host using PER-SHARE context windows. File reads within each
     share use ThreadPoolExecutor (SMB I/O parallelism). LLM analysis is
     sequential (one share at a time — avoids rate-limit storms) in batch
@@ -855,12 +1133,33 @@ def _sweep_one_host(entry: dict, host: str, run_dir: str, credential: Credential
     session = AgentSession(credential, policy, audit, hosts=[host],
                            dc=dc, domain_source=domain_source)
     try:
-        shares = session.smb(host).list_shares()
-        session.share_inventories[host] = shares
-        entry["shares"] = shares
-        dumpable = [s for s in shares if not s.get("special")]
-        echo(f"[domain] {host}: {len(dumpable)} share(s) to analyze "
-             f"({', '.join(s['name'] for s in dumpable)})")
+        if host_plan is not None:
+            shares = [
+                {"name": sh, "remark": "from inventory", "type": 0,
+                 "type_name": "DISK", "special": False}
+                for sh in host_plan.get("shares_order", [])
+            ]
+            session.share_inventories[host] = shares
+            entry["shares"] = shares
+            dumpable = shares
+            echo(f"[domain] {host}: {len(dumpable)} pre-inventoried share(s) to analyze "
+                 f"({', '.join(s['name'] for s in dumpable)})")
+        else:
+            shares = session.smb(host).list_shares()
+            session.share_inventories[host] = shares
+            entry["shares"] = shares
+            dumpable = [s for s in shares if not s.get("special")]
+            echo(f"[domain] {host}: {len(dumpable)} share(s) to "
+                 f"{'inventory' if inventory_only else 'analyze'} "
+                 f"({', '.join(s['name'] for s in dumpable)})")
+
+        if inventory_only:
+            _sweep_one_host_inventory(
+                entry, host, policy, dumpable, session, audit, echo,
+                emit=emit, computers=[c.to_dict() for c in computers],
+                stop_event=stop_event, metrics_sink=metrics_sink,
+                scan_inventory=scan_inventory)
+            return
 
         if _effective_analysis_mode(policy) == "stream":
             _sweep_one_host_stream(entry, host, credential, policy, dc,
@@ -870,7 +1169,10 @@ def _sweep_one_host(entry: dict, host: str, run_dir: str, credential: Credential
                                    state_store=state_store, focus=focus,
                                    stop_event=stop_event,
                                    dedup_cache=dedup_cache,
-                                   metrics_sink=metrics_sink)
+                                   metrics_sink=metrics_sink,
+                                   scan_inventory=scan_inventory,
+                                   host_plan=host_plan,
+                                   source_inventory=source_inventory)
             return
 
         all_findings: list[dict] = []
@@ -907,9 +1209,11 @@ def _sweep_one_host(entry: dict, host: str, run_dir: str, credential: Credential
 
             # Phase 1: dump THIS share — parallel file reads (SMB I/O)
             echo(f"[share] ({si}/{len(dumpable)}) {host}/{share_name}: dumping...")
+            share_plan = (host_plan.get("shares") or {}).get(share_name) if host_plan else None
             file_entries, share_stats, skipped_ext = _dump_single_share(
                 session, host, share_name, policy, echo,
-                read_threads=read_threads)
+                read_threads=read_threads,
+                preseeded_files=share_plan["files"] if share_plan is not None else None)
             for key in total_dump_stats:
                 total_dump_stats[key] += share_stats.get(key, 0)
             entry["bytes_read"] = session.budget.bytes_read
@@ -924,6 +1228,22 @@ def _sweep_one_host(entry: dict, host: str, run_dir: str, credential: Credential
                 credential, policy, audit, host, share_name, file_entries,
                 client_factory, echo, dc=dc, domain_source=domain_source,
                 memory=memory, focus=focus)
+            # Update inventory statuses for batch-analyzed files
+            found_paths = {
+                (f.get("path") or "").replace("\\", "/").strip("/").lower()
+                for f in (result.get("findings") or [])
+            }
+            for fe in file_entries:
+                fp = fe["path"]
+                st = "found" if fp.replace("\\", "/").strip("/").lower() in found_paths else "clean"
+                if scan_inventory is not None:
+                    scan_inventory.update_status(host, share_name, fp, st)
+                if source_inventory is not None and source_inventory is not scan_inventory:
+                    source_inventory.update_status(host, share_name, fp, st)
+            if scan_inventory is not None:
+                scan_inventory.flush()
+            if source_inventory is not None and source_inventory is not scan_inventory:
+                source_inventory.flush()
             share_report = result["report"]
             memory = result["memory"]
             masked_total += int(result.get("masked", 0))
@@ -972,7 +1292,9 @@ def _sweep_one_host_stream(entry, host, credential, policy, dc, domain_source,
                            dumpable, session, audit, client_factory, echo, emit,
                            computers=None, state_store=None, focus: str = "",
                            stop_event: Optional[threading.Event] = None,
-                           dedup_cache=None, metrics_sink=None):
+                           dedup_cache=None, metrics_sink=None,
+                           scan_inventory=None, host_plan: Optional[dict] = None,
+                           source_inventory=None):
     # ONE surrogate factory per host: shares analyzed concurrently still map
     # the same account to the same name (placeholder namespaces stay per share)
     from ..masking import build_surrogate_factory
@@ -1022,6 +1344,7 @@ def _sweep_one_host_stream(entry, host, credential, policy, dc, domain_source,
             echo(f"[share] {host}/{share_name}: resuming from checkpoint "
                  f"({len(led.get('verdicts') or {})} file(s) verdicted, "
                  f"{len(wk.get('pending_files') or [])} queued, walk={walk_desc})")
+        share_plan = (host_plan.get("shares") or {}).get(share_name) if host_plan else None
         # shares run concurrently: no cross-share memory chain in stream mode
         result = analyze_share_streaming(
             credential=credential, policy=policy, audit=audit, session=session,
@@ -1037,6 +1360,10 @@ def _sweep_one_host_stream(entry, host, credential, policy, dc, domain_source,
             has_netlogon=has_netlogon,
             dedup_cache=dedup_cache,
             metrics_sink=metrics_sink,
+            scan_inventory=scan_inventory,
+            source_inventory=source_inventory,
+            preseeded_files=share_plan["files"] if share_plan is not None else None,
+            preseeded_artifacts=share_plan.get("artifacts") if share_plan is not None else None,
             state_sink=(lambda snap: state_store.save(host, share_name, snap))
             if state_store is not None else None)
         with lock:
@@ -1158,10 +1485,13 @@ def _sweep_host_with_retry(entry, host, run_dir, credential, policy, dc,
                            read_threads=10, emit=None, state_store=None,
                            focus: str = "",
                            stop_event: Optional[threading.Event] = None,
-                           dedup_cache=None, metrics_sink=None):
+                           dedup_cache=None, metrics_sink=None,
+                           scan_inventory=None, inventory_only: bool = False,
+                           host_plan: Optional[dict] = None,
+                           source_inventory=None):
     """Sweep one host with transient-error retry. Fills entry fields on
     success; records errors."""
-    echo(f"[domain] {host}: START sweep")
+    echo(f"[domain] {host}: START {'inventory' if inventory_only else 'sweep'}")
     transient_markers = ("no answer", "connection reset", "broken pipe",
                          "unpack requires", "timed out", "timeout")
     for attempt in (1, 2):
@@ -1179,7 +1509,11 @@ def _sweep_host_with_retry(entry, host, run_dir, credential, policy, dc,
                             read_threads=read_threads, emit=emit,
                             state_store=state_store, focus=focus,
                             stop_event=stop_event, dedup_cache=dedup_cache,
-                            metrics_sink=metrics_sink)
+                            metrics_sink=metrics_sink,
+                            scan_inventory=scan_inventory,
+                            inventory_only=inventory_only,
+                            host_plan=host_plan,
+                            source_inventory=source_inventory)
             return
         except Exception as exc:  # noqa: BLE001
             message = str(exc).lower()
@@ -1225,6 +1559,9 @@ def _print_config_banner(credential: Credential, policy: Policy, dc: str,
         f"--analysis-mode {policy.analysis_mode}" if getattr(policy, "analysis_mode", "batch") != "batch" else "",
         f"--max-concurrent-llm {policy.max_concurrent_llm}" if getattr(policy, "max_concurrent_llm", 4) != 4 else "",
         f"--socks-proxy {policy.socks_proxy}" if getattr(policy, "socks_proxy", "") else "",
+        f"--modified-after {policy.modified_after}" if getattr(policy, "modified_after", "") else "",
+        f"--modified-before {policy.modified_before}" if getattr(policy, "modified_before", "") else "",
+        "--no-prioritize-folders" if not getattr(policy, "prioritize_folders", True) else "",
         "--debug" if policy.debug else "",
     ]
     cli_cmd = " \\\n  ".join(p for p in cmd_parts if p)
@@ -1280,6 +1617,11 @@ def _print_config_banner(credential: Credential, policy: Policy, dc: str,
     echo(f" Budget     : {' / '.join(budget_bits) if budget_bits else 'OFF (deterministic sweep)'}")
     echo(f" Streaming  : {'SSE (live output, auto-fallback)' if policy.stream else 'off'}")
     echo(f" Prompt cache: {'on (auto-fallback)' if policy.prompt_cache else 'off'}")
+    mod_a = getattr(policy, "modified_after", "") or ""
+    mod_b = getattr(policy, "modified_before", "") or ""
+    if mod_a or mod_b:
+        echo(f" Period     : {mod_a or '∞'} → {mod_b or 'now'}")
+    echo(f" Priority   : {'high-risk folders first (P0→P3)' if getattr(policy, 'prioritize_folders', True) else 'standard BFS'}")
     if _effective_analysis_mode(policy) == "stream":
         echo(f" Analysis   : stream (group={policy.analysis_group_files} files/request, "
              f"reset@{int(policy.analysis_reset_ratio * 100)}%, "
@@ -1296,6 +1638,19 @@ def _print_config_banner(credential: Credential, policy: Policy, dc: str,
     echo(sep)
 
 
+def _unique_run_dir(audit_dir: str, stamp: str) -> str:
+    """Create and return a fresh ``domain_<stamp>[_N]`` run directory,
+    guaranteeing two runs launched within the same second never collide."""
+    base = os.path.join(audit_dir, f"domain_{stamp}")
+    candidate = base
+    idx = 1
+    while os.path.exists(candidate):
+        idx += 1
+        candidate = f"{base}_{idx}"
+    os.makedirs(candidate, exist_ok=True)
+    return candidate
+
+
 def run_domain_sweep(*, credential: Credential, policy: Policy,
                      audit_dir: str = "runs", dc: str = "", domain_source: str = "auto",
                      computers_filter: str = "", max_hosts: Optional[int] = None,
@@ -1306,7 +1661,11 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
                      focus: str = "",
                      stop_event: Optional[threading.Event] = None,
                      inherit_manifest: bool = False,
-                     metrics_sink: Optional[Callable[[str, str], None]] = None) -> dict:
+                     metrics_sink: Optional[Callable[[str, str], None]] = None,
+                     inventory_only: bool = False,
+                     inventory_sink: Optional[Callable[[str], None]] = None,
+                     from_inventory: Optional[str] = None,
+                     inventory_filters: Optional[dict] = None) -> dict:
     """Sweep a domain. Hosts are SEQUENTIAL (one at a time — LLM analysis is
     the bottleneck, not host discovery). Within each share, files are read
     in PARALLEL via ThreadPoolExecutor (SMB I/O parallelism). The
@@ -1315,7 +1674,12 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
     if not concurrency or concurrency < 1:
         concurrency = int(getattr(policy, "read_threads", 10))
     if reachable_check is None:
-        reachable_check = _port_open
+        if getattr(policy, "transport", "impacket") == "cs-mcp":
+            # Beacon-side enumeration: target TCP-445 is not reachable from the
+            # operator's local machine, so skip the direct socket precheck.
+            reachable_check = lambda _h: True  # noqa: E731
+        else:
+            reachable_check = _port_open
     from .audit import AuditLog
     from .cli_agent import _make_client
 
@@ -1337,6 +1701,9 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
                            load_host_result)
 
     resumed = resume_dir is not None
+    source_inv = None
+    source_inv_path = ""
+    inv_plan: Optional[dict] = None
     if resumed:
         manifest = RunManifest.load(resume_dir)
         if inherit_manifest:
@@ -1357,22 +1724,101 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
         computers = [ComputerRecord(**d)
                      for d in manifest.data.get("computers") or []]
         run_dir = resume_dir
+    elif from_inventory and not inventory_only:
+        from ..domain.base import ComputerRecord
+        from ..scan_inventory import ScanInventory, resolve_inventory_db
+        source_inv_path = resolve_inventory_db(from_inventory, audit_dir=audit_dir)
+        source_inv = ScanInventory(source_inv_path)
+        flt = dict(inventory_filters or {})
+        mod_a = flt.get("modified_after") if flt.get("modified_after") is not None else str(getattr(policy, "modified_after", "") or "")
+        mod_b = flt.get("modified_before") if flt.get("modified_before") is not None else str(getattr(policy, "modified_before", "") or "")
+        try:
+            inv_plan = source_inv.export_pending_by_host_share(
+                priority=flt.get("priority"),
+                max_priority=flt.get("max_priority"),
+                ext=str(flt.get("ext") or ""),
+                host=str(flt.get("host") or ""),
+                share=str(flt.get("share") or ""),
+                q=str(flt.get("q") or ""),
+                modified_after=str(mod_a or ""),
+                modified_before=str(mod_b or ""),
+                include_artifacts=bool(flt.get("include_artifacts", True)),
+            )
+        except Exception:
+            source_inv.close()
+            raise
+        # Reconstruct ComputerRecord list in P0->P3 host order (reusing sibling
+        # run.json metadata when available — 0 AD queries needed).
+        sibling_records: dict[str, ComputerRecord] = {}
+        sibling_dir = os.path.dirname(source_inv_path)
+        if os.path.isfile(os.path.join(sibling_dir, "run.json")):
+            try:
+                sib_mf = RunManifest.load(sibling_dir)
+                for cdict in sib_mf.data.get("computers") or []:
+                    rec = ComputerRecord(**cdict)
+                    sibling_records[(rec.dns_name or rec.cn).lower()] = rec
+            except Exception:  # noqa: BLE001
+                pass
+        computers = [
+            sibling_records.get(h.lower()) or ComputerRecord(cn=h.split(".")[0], dns_name=h)
+            for h in inv_plan["hosts_order"]
+        ]
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        run_dir = _unique_run_dir(audit_dir, stamp)
+        manifest = RunManifest.create(
+            run_dir, hosts=[],
+            components=fingerprint_components(dc, domain_source,
+                                              computers_filter, max_hosts, policy),
+            computers=[c.to_dict() for c in computers])
     else:
         computers = _resolve_computers(credential, dc, domain_source,
                                        computers_filter, source_override)
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-        run_dir = os.path.join(audit_dir, f"domain_{stamp}")
-        os.makedirs(run_dir, exist_ok=True)
+        run_dir = _unique_run_dir(audit_dir, stamp)
         manifest = RunManifest.create(
             run_dir, hosts=[],
             components=fingerprint_components(dc, domain_source,
                                               computers_filter, max_hosts, policy),
             computers=[c.to_dict() for c in computers])
     state_store = ShareStateStore(run_dir)
+    from ..scan_inventory import ScanInventory
+    scan_inv = ScanInventory(os.path.join(run_dir, "scan_inventory.db"))
+    if inv_plan is not None:
+        # Pre-seed the new run's inventory DB so live Monitor shows the queue immediately
+        for h in inv_plan["hosts_order"]:
+            h_slot = inv_plan["by_host"][h]
+            for sh in h_slot["shares_order"]:
+                s_slot = h_slot["shares"][sh]
+                for pf in s_slot["files"]:
+                    scan_inv.record_file(
+                        h, sh, pf["path"], size=pf["size"], written=pf["written"],
+                        folder_priority=pf["priority"], triage_kind=pf["triage_kind"],
+                        status="pending",
+                    )
+                for art in s_slot["artifacts"]:
+                    scan_inv.record_file(
+                        h, sh, art["path"], size=art["size"], written=art["written"],
+                        folder_priority=art["priority"], triage_kind="artifact",
+                        status="artifact", note=art["reason"],
+                    )
+        scan_inv.flush()
+    if inventory_sink is not None:
+        try:
+            inventory_sink(scan_inv.db_path)
+        except Exception:  # noqa: BLE001
+            pass
     if not resumed:
         echo(f"[domain] run dir: {run_dir}")
-        echo(f"[domain] interrupted? continue exactly here with "
-             f"--resume {run_dir}")
+        echo(f"[domain] file inventory: {scan_inv.db_path}")
+        if inventory_only:
+            echo("[domain] INVENTORY-ONLY mode — 0 LLM calls, cataloging all candidate files")
+        elif inv_plan is not None:
+            echo(f"[domain] FROM-INVENTORY AI sweep — {inv_plan['total_files']} pending file(s), "
+                 f"{inv_plan['total_artifacts']} artifact(s) across {len(inv_plan['hosts_order'])} host(s) "
+                 f"(source: {source_inv_path})")
+        else:
+            echo(f"[domain] interrupted? continue exactly here with "
+                 f"--resume {run_dir}")
 
     # Filter excluded hosts & Domain Controllers (skip_dc) BEFORE sweeping,
     # while recording skipped entries transparently in the coverage matrix.
@@ -1533,7 +1979,11 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
                                read_threads=concurrency, emit=emit,
                                state_store=state_store, focus=focus,
                                stop_event=stop_event, dedup_cache=dedup_cache,
-                               metrics_sink=metrics_sink)
+                               metrics_sink=metrics_sink,
+                               scan_inventory=scan_inv,
+                               inventory_only=inventory_only,
+                               host_plan=(inv_plan["by_host"].get(host) if inv_plan is not None else None),
+                               source_inventory=source_inv)
         _emit_metric("host_done", host)
         _update_manifest_host(manifest, entry, started,
                               total_bytes=sum(r["bytes_read"] for r in results),
@@ -1599,10 +2049,18 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
         echo(f"[cache] {cache_stats['hits']} hit(s) / {cache_stats['misses']} "
              f"miss(es), {cache_stats['bytes_served'] // 1024} KiB served "
              f"from {cache_stats['db_path']}")
+    inv_summary = scan_inv.summary()
+    scan_inv.close()
+    if source_inv is not None:
+        source_inv.close()
+    if inventory_only and not stopped:
+        echo(f"[domain] inventory ready ({inv_summary.get('pending', 0)} pending file(s)) — "
+             f"launch AI scan directly with: credshrike agent --from-inventory {run_dir} ...")
     return {"hosts": all_results, "merged": merged, "index_html": index_path,
             "run_dir": run_dir, "computers": [c.to_dict() for c in computers],
             "resumed": resumed, "stopped": stopped, "cache": cache_stats,
-            "scan_metrics": scan_metrics}
+            "scan_metrics": scan_metrics, "scan_inventory": inv_summary,
+            "inventory_only": inventory_only, "from_inventory": source_inv_path or None}
 
 
 def _update_manifest_host(manifest, entry: dict, started: float,

@@ -115,6 +115,18 @@ def _load_policy(args) -> Policy:
         policy.gpo_mode = args.gpo_mode
     if getattr(args, "dedup_content", None) is not None:
         policy.dedup_content = bool(args.dedup_content)
+    if getattr(args, "modified_after", None):
+        val = str(args.modified_after).strip()
+        from ..scan_inventory import parse_date_bound
+        parse_date_bound(val)
+        policy.modified_after = val
+    if getattr(args, "modified_before", None):
+        val = str(args.modified_before).strip()
+        from ..scan_inventory import parse_date_bound
+        parse_date_bound(val, end_of_day=True)
+        policy.modified_before = val
+    if getattr(args, "prioritize_folders", None) is not None:
+        policy.prioritize_folders = bool(args.prioritize_folders)
     if getattr(args, "skip_exts", None) is not None:
         raw = args.skip_exts.strip().lower()
         if raw == "none" or raw == "":
@@ -252,6 +264,7 @@ PRESET_ALIASES = {"full": "host", "full-domain": "domain",
                   "snaffler": "regex-sweep"}
 DOMAIN_PRESET = "domain"
 HOST_PRESET = "host"
+INVENTORY_PRESET = "inventory"
 
 
 def normalize_preset(name):
@@ -266,7 +279,7 @@ def _apply_sweep_budget_defaults(policy, preset, args) -> None:
     the read decision is code-side, so the runaway-LLM budgets default OFF.
     Agent-driven presets (custom goal, regex-sweep) keep the caps; any
     explicit budget flag overrides in both directions."""
-    if preset not in ("domain", "host"):
+    if preset not in ("domain", "host", "inventory"):
         return
     if getattr(args, "max_tool_calls", None) is None:
         policy.max_tool_calls = 0
@@ -287,11 +300,35 @@ def _resolve_preset(args) -> Optional[str]:
 
 
 def cmd_agent(args) -> None:
-    # build credential + policy once for ALL presets
-    credential = build_credential(args)
+    # build policy + credential once for ALL presets
     policy = _load_policy(args)
     concurrency = args.concurrency if args.concurrency is not None else policy.read_threads
     preset = _resolve_preset(args)
+    # Parity with Web UI: in cs-mcp mode, file enumeration runs inside the
+    # beacon's domain context, so host / resume / from-inventory runs do not
+    # require SMB passwords when --user and --profile are omitted.
+    if (policy.transport == "cs-mcp" and not getattr(args, "user", None)
+            and not getattr(args, "profile", None)):
+        needs_ad = (
+            preset == DOMAIN_PRESET
+            and not getattr(args, "resume", None)
+            and not getattr(args, "from_inventory", None)
+            and not (getattr(args, "host", None) or "").strip()
+        )
+        if needs_ad:
+            raise ValueError(
+                "cs-mcp domain sweep requires AD credentials for LDAP/ADWS "
+                "computer discovery — pass --user/--domain or use --host / --from-inventory."
+            )
+        from ..credentials import AuthType, Credential
+        credential = Credential(
+            auth_type=AuthType.PASSWORD,
+            username="beacon-context",
+            domain=(getattr(args, "domain", None) or "cs-mcp").strip(),
+            password="",
+        )
+    else:
+        credential = build_credential(args)
 
     # SMB/LDAP/ADWS/Kerberos through the proxy, LLM API calls stay direct
     if policy.socks_proxy:
@@ -340,6 +377,50 @@ def _cmd_agent_dispatch(args, credential, policy, concurrency, preset) -> None:
     # deterministic) — it becomes the operator FOCUS injected into every
     # share-analysis prompt
     focus = (getattr(args, "goal", "") or "").strip()
+
+    if getattr(args, "from_inventory", None):
+        from .orchestrator import run_domain_sweep
+        _apply_sweep_budget_defaults(policy, DOMAIN_PRESET, args)
+        inv_filters: dict = {}
+        if getattr(args, "max_priority", None) is not None:
+            inv_filters["max_priority"] = int(args.max_priority)
+        if getattr(args, "inventory_ext", None):
+            inv_filters["ext"] = str(args.inventory_ext).strip()
+        if getattr(args, "host", None):
+            hosts_arg = [h.strip() for h in args.host.split(",") if h.strip()]
+            if len(hosts_arg) == 1:
+                inv_filters["host"] = hosts_arg[0]
+        run_domain_sweep(
+            credential=credential, policy=policy,
+            audit_dir=args.audit_dir, dc=args.dc or "",
+            domain_source=args.source,
+            max_hosts=args.max_hosts or None,
+            concurrency=concurrency,
+            focus=focus,
+            from_inventory=args.from_inventory,
+            inventory_filters=inv_filters,
+        )
+        return
+
+    if preset == INVENTORY_PRESET:
+        from .orchestrator import run_domain_sweep
+        from ..domain.base import ComputerRecord
+        hosts_arg = [h.strip() for h in (args.host or "").split(",") if h.strip()]
+        src_ov = (
+            (lambda: [ComputerRecord(cn=h.split(".")[0], dns_name=h) for h in hosts_arg])
+            if hosts_arg else None
+        )
+        run_domain_sweep(
+            credential=credential, policy=policy,
+            audit_dir=args.audit_dir, dc=args.dc or "",
+            domain_source=args.source,
+            computers_filter=args.computers_filter or "",
+            max_hosts=args.max_hosts or None,
+            concurrency=concurrency,
+            source_override=src_ov,
+            inventory_only=True,
+        )
+        return
 
     if preset == DOMAIN_PRESET:
         import os
@@ -584,7 +665,7 @@ def register(subparsers) -> None:
                    help="YAML file of {name: regex} patterns added to the built-in "
                         "set for smb_scan_share (same name replaces built-in)")
     p.add_argument("--preset",
-                   choices=["domain", "host", "regex-sweep", "custom",
+                   choices=["domain", "host", "inventory", "regex-sweep", "custom",
                             "full-domain", "full", "snaffler"],
                    default=None,
                    help="scope of the sweep: 'domain' = every computer in the "
@@ -732,6 +813,24 @@ def register(subparsers) -> None:
     p.add_argument("--no-dedup", dest="dedup_content", action="store_false",
                    default=None,
                    help="disable cross-file SHA-256 content deduplication")
+    p.add_argument("--modified-after", default=None, metavar="DATE",
+                   help="only scan files modified on/after DATE (YYYY-MM-DD, ISO-8601, "
+                        "or relative like 30d, 90d, 6m, 1y)")
+    p.add_argument("--modified-before", default=None, metavar="DATE",
+                   help="only scan files modified on/before DATE (YYYY-MM-DD, ISO-8601, "
+                        "or relative like 30d, 90d, 1y)")
+    p.add_argument("--no-prioritize-folders", dest="prioritize_folders",
+                   action="store_false", default=None,
+                   help="disable high-risk folder priority ordering during BFS walk")
+    p.add_argument("--from-inventory", default=None, metavar="RUN_DIR_OR_DB",
+                   help="launch an AI scan directly on an existing scan_inventory.db "
+                        "(pass a run dir, .db path, or 'latest') — skips AD discovery "
+                        "and SMB directory walking")
+    p.add_argument("--max-priority", type=int, choices=[0, 1, 2, 3], default=None,
+                   help="with --from-inventory: only scan files with folder priority "
+                        "<= N (0=P0-Critical, 1=P0+P1, 2=P0-P2, 3=all)")
+    p.add_argument("--inventory-ext", default=None, metavar="EXT",
+                   help="with --from-inventory: restrict scan to one extension (e.g. .ps1)")
     p.add_argument("--context-limit", type=int, default=None,
                    help="your model's context window in tokens (e.g. 128000 for "
                         "GLM). When the conversation passes 75%% of it, old tool "

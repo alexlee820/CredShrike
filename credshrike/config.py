@@ -62,6 +62,12 @@ DEFAULT_POLICY_DICT: dict[str, Any] = {
     "gpo_mode": "smart",
     "dedup_content": True,              # SHA-256 cross-share/host dedup
     "dedup_max_bytes": 1024 * 1024 * 1024,  # 1 GiB memory ceiling for dedup cache
+    # --- modified-period filter & high-risk folder priority scheduling -----
+    # modified_after / modified_before: YYYY-MM-DD, ISO-8601, or relative
+    # (30d, 90d, 6m, 1y). Empty = unbounded on that side.
+    "modified_after": "",
+    "modified_before": "",
+    "prioritize_folders": True,         # walk P0/P1 sensitive folders first
     # LLM wire protocol: anthropic (Messages API, default) or openai
     # (chat.completions — Ollama/vLLM/LM Studio/OpenRouter/OpenAI; base_url
     # should include /v1). CLI: --api-protocol
@@ -224,6 +230,9 @@ class Policy:
     gpo_mode: str = DEFAULT_POLICY_DICT["gpo_mode"]
     dedup_content: bool = DEFAULT_POLICY_DICT["dedup_content"]
     dedup_max_bytes: int = DEFAULT_POLICY_DICT["dedup_max_bytes"]
+    modified_after: str = DEFAULT_POLICY_DICT["modified_after"]
+    modified_before: str = DEFAULT_POLICY_DICT["modified_before"]
+    prioritize_folders: bool = DEFAULT_POLICY_DICT["prioritize_folders"]
     model: str = DEFAULT_POLICY_DICT["model"]
     max_tokens: int = DEFAULT_POLICY_DICT["max_tokens"]
     read_gate: str = DEFAULT_POLICY_DICT["read_gate"]          # none | ai | size

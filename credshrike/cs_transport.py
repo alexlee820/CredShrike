@@ -688,4 +688,4 @@ def arm_cs_transport(policy) -> None:
         return CobaltStrikeTransport(backend, chooser.pick(host), host,
                                      deadline_seconds=deadline)
 
-    arm_transport(provider, closer=closer)
+    return arm_transport(provider, closer=closer)

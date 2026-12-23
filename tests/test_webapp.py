@@ -767,7 +767,85 @@ def test_ui_dashboard_elements_present(client):
     html = client.get("/").get_data(as_text=True)
     for cid in ("hero", "meter", "arc", "phases", "rateGraph", "themeBtn",
                 "modalDialog", "setupSummaryPairs", "catFilter", "feedLines",
-                "kpiAnalyzed", "kpiSkipped", "kpiMasked", "kpiFindings"):
+                "kpiAnalyzed", "kpiSkipped", "kpiMasked", "kpiFindings",
+                "transport", "transportSeg", "csMcpUrl", "csMcpToken",
+                "csBeacon", "csDeadlineMin", "csSleepBoost"):
         assert f'id="{cid}"' in html, cid
+
+
+def test_webapp_cs_mcp_policy_override_and_host_sweep(tmp_path, client, monkeypatch):
+    """Web UI supports transport=cs-mcp, arms/disarms the CS transport cleanly,
+    allows passwordless host sweeps (beacon-side context), never leaks the MCP
+    bearer token into public context, and rejects domain sweeps without AD creds."""
+    from credshrike.config import Policy
+    import credshrike.cs_transport as cs_mod
+    import credshrike.smb_session as smb_mod
+
+    p = Policy()
+    webapp._apply_policy_overrides(p, {
+        "transport": "cs-mcp",
+        "cs_mcp_url": "http://teamserver:50051",
+        "cs_mcp_token": "super-secret-mcp-token",
+        "cs_beacon": "affinity",
+        "cs_deadline_minutes": "15",
+        "cs_sleep_boost": "5 50:60 50",
+    })
+    assert p.transport == "cs-mcp"
+    assert p.cs_mcp_url == "http://teamserver:50051"
+    assert p.cs_mcp_token == "super-secret-mcp-token"
+    assert p.cs_beacon == "affinity"
+    assert p.cs_deadline_minutes == 15.0
+    assert p.cs_sleep_boost == "5 50:60 50"
+
+    # Domain sweep with cs-mcp and NO AD username must fail with actionable guidance
+    r_bad = client.post("/api/runs", json={
+        "preset": "domain",
+        "transport": "cs-mcp",
+        "cs_mcp_url": "http://teamserver:50051",
+        "audit_dir": str(tmp_path),
+    }).get_json()
+    s_bad = _wait_status(client, r_bad["id"], {"done", "error"})
+    assert s_bad["status"] == "error"
+    assert "AD credentials" in s_bad["error"]
+
+    # Host sweep with cs-mcp and NO SMB password should arm CS transport, run,
+    # never leak cs_mcp_token, and disarm cleanly on exit.
+    events = {"armed": 0, "closed": 0}
+    from test_agent import FakeSMB
+
+    def fake_arm(policy):
+        events["armed"] += 1
+        assert policy.cs_mcp_url == "http://teamserver:50051"
+        return smb_mod.arm_transport(
+            lambda host: FakeSMB(),
+            closer=lambda: events.__setitem__("closed", events["closed"] + 1),
+        )
+
+    monkeypatch.setattr(cs_mod, "arm_cs_transport", fake_arm)
+    monkeypatch.setattr(
+        webapp, "_client_factory",
+        lambda: SimpleNamespace(messages=SlowFakeMessages()),
+    )
+
+    r_ok = client.post("/api/runs", json={
+        "preset": "host",
+        "host": "filesrv01.corp.local",
+        "transport": "cs-mcp",
+        "cs_mcp_url": "http://teamserver:50051",
+        "cs_mcp_token": "super-secret-mcp-token",
+        "cs_beacon": "affinity",
+        "analysis_mode": "batch",
+        "analysis_triage": False,
+        "audit_dir": str(tmp_path),
+    }).get_json()
+    s_ok = _wait_status(client, r_ok["id"], {"done", "error"})
+    assert s_ok["status"] == "done", s_ok.get("error")
+    assert events["armed"] == 1
+    assert events["closed"] == 1
+    assert smb_mod.active_transport_provider() is None
+    assert s_ok["context"]["transport"] == "cs-mcp"
+    assert s_ok["context"]["cs_beacon"] == "affinity"
+    assert "super-secret-mcp-token" not in json.dumps(s_ok["context"])
+
 
 

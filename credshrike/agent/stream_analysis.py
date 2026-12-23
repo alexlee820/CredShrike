@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import threading
 import time
@@ -237,9 +238,10 @@ def llm_request(client, policy: Policy, messages: list[dict], echo,
 # --------------------------------------------------------------------------- #
 def _drain(q: Queue, limit: int, wait_s: float, done: threading.Event,
            stop_event: Optional[threading.Event] = None) -> list:
-    """Collect up to ``limit`` paths, waiting at most ``wait_s`` for the
-    first while polling ``stop_event`` every 0.15s for responsive cancellation.
-    The walk's None sentinel sets ``done`` (never re-queued)."""
+    """Collect up to ``limit`` paths, waiting at most ``wait_s`` to fill a
+    micro-batch while polling ``stop_event`` every 0.15s for responsive
+    cancellation. Returns immediately once ``limit`` is reached or the walk
+    finishes (``done`` set / None sentinel)."""
     batch: list = []
     deadline = time.monotonic() + wait_s
     first = None
@@ -270,7 +272,17 @@ def _drain(q: Queue, limit: int, wait_s: float, done: threading.Event,
         try:
             item = q.get_nowait()
         except Empty:
-            break
+            if done.is_set():
+                break
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            try:
+                item = q.get(timeout=min(0.05, rem))
+            except Empty:
+                if done.is_set():
+                    break
+                continue
         if item is None:
             done.set()
             break
@@ -361,7 +373,11 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
                             state_sink: Optional[Callable] = None,
                             has_netlogon: bool = False,
                             dedup_cache: Optional[ContentDedupCache] = None,
-                            metrics_sink: Optional[Callable[[str, str], None]] = None) -> dict:
+                            metrics_sink: Optional[Callable[[str, str], None]] = None,
+                            scan_inventory=None,
+                            source_inventory=None,
+                            preseeded_files: Optional[list[dict]] = None,
+                            preseeded_artifacts: Optional[list[dict]] = None) -> dict:
     """Same result contract as _analyze_share_batches:
     {"report", "findings", "memory", "masked", "masked_entities", "stats",
      "artifacts" (use_triage only)}.
@@ -517,6 +533,16 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
                 pending_map[np] = dict(f)
                 q.put(dict(f))
 
+    def _on_skipped(sk):
+        if scan_inventory is not None and sk.get("kind") == "skipped_period":
+            scan_inventory.record_file(
+                host, share_name, sk["path"], size=sk.get("size", 0),
+                written=sk.get("written", ""),
+                folder_priority=sk.get("priority"),
+                triage_kind="period", status="skipped_period",
+                note=sk.get("reason", ""),
+            )
+
     def _on_file(f):
         prior = ledger.verdicts.get(_norm(f["path"]))
         if prior and prior.get("verdict") not in (None, "UNRESOLVED"):
@@ -530,9 +556,23 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
                     metrics_sink("gpo_skipped", "1")
                 except Exception:  # noqa: BLE001
                     pass
+            if scan_inventory is not None:
+                scan_inventory.record_file(
+                    host, share_name, f["path"], size=f.get("size", 0),
+                    written=f.get("written", ""),
+                    folder_priority=f.get("priority"),
+                    triage_kind="gpo", status="skipped_gpo", note=gpo_reason,
+                )
             return
         if not use_triage:
             _note_matched(f["path"])
+            if scan_inventory is not None:
+                scan_inventory.record_file(
+                    host, share_name, f["path"], size=f.get("size", 0),
+                    written=f.get("written", ""),
+                    folder_priority=f.get("priority"),
+                    triage_kind="relay", status="pending",
+                )
             _enqueue_file(f)
             return
         from ..patterns import triage as snaffler_triage
@@ -545,6 +585,13 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
         kind = verdict["kind"]
         if kind == "relay" or (kind == "artifact" and verdict.get("read")):
             _note_matched(f["path"])
+            if scan_inventory is not None:
+                scan_inventory.record_file(
+                    host, share_name, f["path"], size=f.get("size", 0),
+                    written=f.get("written", ""),
+                    folder_priority=f.get("priority"),
+                    triage_kind="relay", status="pending",
+                )
             _enqueue_file(f)             # relay content -> LLM
         elif kind in ("artifact", "green"):
             _note_matched(f["path"])
@@ -553,6 +600,14 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
                     metrics_sink("artifact", "1")
                 except Exception:  # noqa: BLE001
                     pass
+            if scan_inventory is not None:
+                scan_inventory.record_file(
+                    host, share_name, f["path"], size=f.get("size", 0),
+                    written=f.get("written", ""),
+                    folder_priority=f.get("priority"),
+                    triage_kind="artifact", status="artifact",
+                    note=verdict.get("reason", ""),
+                )
             artifacts_found.append(
                 {"path": f["path"], "size": f.get("size", 0),
                  "tier": verdict.get("tier", "green"),
@@ -564,8 +619,90 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
         elif kind is None:
             triage_none.append(f["path"])
 
+    def _same_inv_db() -> bool:
+        if source_inventory is None or scan_inventory is None:
+            return source_inventory is scan_inventory
+        if source_inventory is scan_inventory:
+            return True
+        sp = getattr(source_inventory, "db_path", "")
+        bp = getattr(scan_inventory, "db_path", "")
+        return bool(sp and bp and os.path.abspath(sp) == os.path.abspath(bp))
+
+    def _update_inv_status(fpath: str, st: str, note: str = "") -> None:
+        if scan_inventory is not None:
+            scan_inventory.update_status(host, share_name, fpath, st, note)
+        if source_inventory is not None and not _same_inv_db():
+            source_inventory.update_status(host, share_name, fpath, st, note)
+
+    def _flush_inventories() -> None:
+        if scan_inventory is not None:
+            try:
+                scan_inventory.flush()
+            except Exception:  # noqa: BLE001
+                pass
+        if source_inventory is not None and not _same_inv_db():
+            try:
+                source_inventory.flush()
+            except Exception:  # noqa: BLE001
+                pass
+
     walker_thread = None
-    if walk_resume.get("done"):
+    if preseeded_files is not None:
+        # From-Inventory AI scan: skip SMB directory walking completely and feed
+        # pre-prioritized files straight into the LLM queue.
+        from ..patterns import triage as _pre_triage
+        walk_state["done"] = True
+        pre_files = [dict(pf) for pf in preseeded_files]
+        for pf in pre_files:
+            np = _norm(pf.get("path", ""))
+            prior = ledger.verdicts.get(np)
+            if prior and prior.get("verdict") not in (None, "UNRESOLVED"):
+                continue
+            _note_matched(pf["path"])
+            if scan_inventory is not None:
+                scan_inventory.record_file(
+                    host, share_name, pf["path"], size=pf.get("size", 0),
+                    written=pf.get("written", ""),
+                    folder_priority=pf.get("priority"),
+                    triage_kind=pf.get("triage_kind") or "relay",
+                    status="pending",
+                )
+            _enqueue_file(pf)
+        seen_art = {_norm(a.get("path", "")) for a in artifacts_found}
+        for art in (preseeded_artifacts or ()):
+            ap = art.get("path", "")
+            if not ap or _norm(ap) in seen_art:
+                continue
+            seen_art.add(_norm(ap))
+            tier = art.get("tier")
+            reason = art.get("reason") or ""
+            if not tier:
+                tv = _pre_triage(ap, scan_documents=bool(getattr(policy, "scan_documents", True)))
+                tier = tv.get("tier") or ("green" if tv.get("kind") == "green" else "yellow")
+                reason = reason or tv.get("reason", "pre-inventoried artifact")
+            _note_matched(ap)
+            if metrics_sink is not None:
+                try:
+                    metrics_sink("artifact", "1")
+                except Exception:  # noqa: BLE001
+                    pass
+            if scan_inventory is not None:
+                scan_inventory.record_file(
+                    host, share_name, ap, size=art.get("size", 0),
+                    written=art.get("written", ""),
+                    folder_priority=art.get("priority"),
+                    triage_kind="artifact", status="artifact", note=reason,
+                )
+            artifacts_found.append({
+                "path": ap, "size": art.get("size", 0),
+                "tier": tier, "reason": reason,
+            })
+        say("walk", f"[share] {host}/{share_name}: using pre-built inventory "
+                    f"({len(pre_files)} file(s), {len(artifacts_found)} artifact(s) — 0 SMB dir walks)")
+        walk_result.update(files=list(seeded_files) + pre_files, dirs=0, skipped=[])
+        walk_done.set()
+        q.put(None)
+    elif walk_resume.get("done"):
         say("walk", f"[share] {host}/{share_name}: folder walk already complete in checkpoint — skipping SMB walk")
         walk_result.update(files=list(seeded_files), dirs=0, skipped=[])
         walk_done.set()
@@ -585,12 +722,16 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
                     skip_exts=DISCARD_EXTS if use_triage else set(policy.dump_skip_exts),
                     conn_pool=pool, walk_threads=session.read_threads,
                     on_file=_on_file,
+                    on_skipped=_on_skipped,
                     stop_event=stop_event,
                     seed_seen_dirs=walk_resume.get("seen_dirs") or None,
                     seed_frontier=walk_resume.get("frontier") if walk_resume.get("seen_dirs") else None,
                     walk_state=walk_state,
                     gpo_mode=gpo_mode,
-                    has_netlogon=has_netlogon)
+                    has_netlogon=has_netlogon,
+                    modified_after=str(getattr(policy, "modified_after", "") or ""),
+                    modified_before=str(getattr(policy, "modified_before", "") or ""),
+                    prioritize_folders=bool(getattr(policy, "prioritize_folders", True)))
                 walk_result.update(files=list(seeded_files) + files, dirs=dirs, skipped=skipped)
                 if skipped and metrics_sink is not None:
                     try:
@@ -600,6 +741,7 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
             except Exception as exc:  # noqa: BLE001 — surfaced via result
                 walk_result.update(error=str(exc), files=list(seeded_files), dirs=0, skipped=[])
             finally:
+                _flush_inventories()
                 walk_done.set()
                 q.put(None)
 
@@ -687,6 +829,7 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
                         data = _b64.b64decode(read.get("content_b64", ""))
                     except Exception as exc:  # noqa: BLE001
                         ledger.unreadable[path] = str(exc)[:80]
+                        _update_inv_status(path, "unreadable", str(exc)[:80])
                         say("ai", f"  ! read failed: {path} — {str(exc)[:60]}")
                         continue
                     if _is_ext_doc(ext) and data:
@@ -716,6 +859,11 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
                         origin = cached_v["origin"]
                         ledger.record(path, cached_v["verdict"],
                                       f"dedup: identical content to {origin}")
+                        _update_inv_status(
+                            path,
+                            "found" if cached_v["verdict"] == "FOUND" else "dedup",
+                            f"dedup: identical to {origin}",
+                        )
                         if cached_v["verdict"] == "FOUND":
                             for cf in cached_v.get("findings") or ():
                                 cloned = dict(cf)
@@ -796,6 +944,8 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
                 verdict = verdicts.get(np)
                 if verdict:
                     ledger.record(e["path"], verdict, "")
+                    inv_st = "found" if verdict.upper() == "FOUND" else "clean"
+                    _update_inv_status(e["path"], inv_st)
                 with pending_lock:
                     pending_map.pop(np, None)
             for finding in findings:
@@ -832,6 +982,7 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
                       f"(total {total_seen} files)")
             _checkpoint()
     finally:
+        _flush_inventories()
         if own_conn:
             try:
                 read_conn.close()
