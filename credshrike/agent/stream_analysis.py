@@ -525,6 +525,11 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
         gpo_reason = sysvol_gpo_file_skip_reason(share_name, f["path"], gpo_mode=gpo_mode)
         if gpo_reason:
             gpo_skipped.append((f["path"], gpo_reason))
+            if metrics_sink is not None:
+                try:
+                    metrics_sink("gpo_skipped", "1")
+                except Exception:  # noqa: BLE001
+                    pass
             return
         if not use_triage:
             _note_matched(f["path"])
@@ -543,6 +548,11 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
             _enqueue_file(f)             # relay content -> LLM
         elif kind in ("artifact", "green"):
             _note_matched(f["path"])
+            if metrics_sink is not None:
+                try:
+                    metrics_sink("artifact", "1")
+                except Exception:  # noqa: BLE001
+                    pass
             artifacts_found.append(
                 {"path": f["path"], "size": f.get("size", 0),
                  "tier": verdict.get("tier", "green"),
@@ -582,6 +592,11 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
                     gpo_mode=gpo_mode,
                     has_netlogon=has_netlogon)
                 walk_result.update(files=list(seeded_files) + files, dirs=dirs, skipped=skipped)
+                if skipped and metrics_sink is not None:
+                    try:
+                        metrics_sink("skipped_ext", str(len(skipped)))
+                    except Exception:  # noqa: BLE001
+                        pass
             except Exception as exc:  # noqa: BLE001 — surfaced via result
                 walk_result.update(error=str(exc), files=list(seeded_files), dirs=0, skipped=[])
             finally:
@@ -718,6 +733,11 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
                 masked = content
                 if masker is not None:
                     masked, _hits = masker.mask_text(content)
+                    if _hits and metrics_sink is not None:
+                        try:
+                            metrics_sink("masked", str(len(_hits)))
+                        except Exception:  # noqa: BLE001
+                            pass
                 ledger.note_file(path)
                 ledger.record_tokens(masked, masker, path)
                 entries.append({"path": path, "masked": masked,
@@ -751,6 +771,11 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
                 + "\n".join(chunk)
             say("ai", f"[ai] {share_name}: request ({len(entries)} files, "
                       f"{len(prompt) // 1000}K chars)")
+            if metrics_sink is not None:
+                try:
+                    metrics_sink("phase", "analyze")
+                except Exception:  # noqa: BLE001
+                    pass
             messages.append({"role": "user", "content": prompt})
             session_chars += len(prompt)
             try:
@@ -776,6 +801,13 @@ def analyze_share_streaming(*, credential: Credential, policy: Policy, audit,
             for finding in findings:
                 finding.setdefault("path", entries[0]["path"])
                 ledger.findings.append(finding)
+            if metrics_sink is not None:
+                try:
+                    metrics_sink("analyzed", str(len(entries)))
+                    if findings:
+                        metrics_sink("finding", str(len(findings)))
+                except Exception:  # noqa: BLE001
+                    pass
             # Populate SHA-256 dedup cache with newly judged files
             if dedup_cache is not None:
                 batch_restored = [dict(f) for f in findings]

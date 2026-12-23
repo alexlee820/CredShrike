@@ -1322,6 +1322,14 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
     if client_factory is None:
         client_factory = lambda: _make_client(policy)  # noqa: E731
 
+    def _emit_metric(kind: str, value: str = "") -> None:
+        if metrics_sink is not None:
+            try:
+                metrics_sink(kind, value)
+            except Exception:  # noqa: BLE001
+                pass
+
+    _emit_metric("phase", "discover")
     # ---- resume vs fresh: establish run_dir + manifest -------------------- #
     from ..runstate import (RunManifest, ShareStateStore,
                            apply_manifest_components,
@@ -1393,6 +1401,7 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
 
     if max_hosts:
         hosts = hosts[:max_hosts]
+    _emit_metric("hosts_total", str(len(hosts)))
     manifest.data["hosts_order"] = list(hosts)
     for h in hosts:
         manifest.data["hosts"].setdefault(
@@ -1481,6 +1490,7 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
             break
         entry = results[index - 1]
         if entry.get("status") == "done":
+            _emit_metric("host_done", host)
             echo(f"[domain] ({index}/{len(hosts)}) {host}: done in previous "
                  f"session — skipping")
             continue
@@ -1508,12 +1518,15 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
         is_up = reach_map[host] if host in reach_map else reachable_check(host)
         if not is_up:
             entry["status"] = "unreachable"
+            _emit_metric("host_done", host)
             _update_manifest_host(manifest, entry, started,
                                   total_bytes=total_bytes, total_calls=total_calls)
             echo(f"[domain] {host}: SMB 445 unreachable — skipped")
             continue
         manifest.mark_host(host, status="in-progress")
         manifest.save()
+        _emit_metric("host_start", host)
+        _emit_metric("phase", "walk")
         echo(f"[domain] ({index}/{len(hosts)}) {host}: sweeping")
         _sweep_host_with_retry(entry, host, run_dir, credential, policy, dc,
                                domain_source, computers, client_factory, echo,
@@ -1521,6 +1534,7 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
                                state_store=state_store, focus=focus,
                                stop_event=stop_event, dedup_cache=dedup_cache,
                                metrics_sink=metrics_sink)
+        _emit_metric("host_done", host)
         _update_manifest_host(manifest, entry, started,
                               total_bytes=sum(r["bytes_read"] for r in results),
                               total_calls=sum(r["tool_calls"] for r in results))
@@ -1529,6 +1543,7 @@ def run_domain_sweep(*, credential: Credential, policy: Policy,
             echo(f"[domain] paused cleanly after {host} — resume anytime from {run_dir}")
             break
 
+    _emit_metric("phase", "report")
     # Aggregate domain-wide matched-extension counts & SHA-256 dedup stats
     domain_ext_counts: dict[str, int] = {}
     domain_matched = 0

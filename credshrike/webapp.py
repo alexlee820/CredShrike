@@ -86,16 +86,100 @@ class RunState:
         self.matched_ext_files = 0
         self.ext_counts: dict[str, int] = {}
         self.dedup_hits = 0
+        self.files_analyzed = 0
+        self.files_skipped_ext = 0
+        self.gpo_skipped = 0
+        self.masked_values = 0
+        self.findings_count = 0
+        self.artifacts_count = 0
+        self.hosts_total = 0
+        self.hosts_done = 0
+        self.current_host = ""
+        self.phase = "prepare"       # prepare|discover|walk|analyze|report|done
+        self.finished_at: float | None = None
+        self._rate_by_sec: dict[int, int] = {}
         self.lock = threading.Lock()
 
-    def record_metric(self, kind: str, ext: str = "") -> None:
+    def _bump_rate(self, count: int) -> None:
+        if count <= 0:
+            return
+        sec = max(0, int(time.time() - self.created))
+        self._rate_by_sec[sec] = self._rate_by_sec.get(sec, 0) + count
+        cutoff = sec - 180
+        if len(self._rate_by_sec) > 200:
+            for k in [k for k in self._rate_by_sec if k < cutoff]:
+                del self._rate_by_sec[k]
+
+    def record_metric(self, kind: str, value: str = "") -> None:
         with self.lock:
             if kind == "matched":
                 self.matched_ext_files += 1
-                if ext:
-                    self.ext_counts[ext] = self.ext_counts.get(ext, 0) + 1
+                if value:
+                    self.ext_counts[value] = self.ext_counts.get(value, 0) + 1
             elif kind == "dedup":
                 self.dedup_hits += 1
+                self.files_analyzed += 1
+                self._bump_rate(1)
+            elif kind == "analyzed":
+                try:
+                    n = max(1, int(value or 1))
+                except (TypeError, ValueError):
+                    n = 1
+                self.files_analyzed += n
+                self._bump_rate(n)
+            elif kind == "skipped_ext":
+                try:
+                    self.files_skipped_ext += max(0, int(value or 1))
+                except (TypeError, ValueError):
+                    self.files_skipped_ext += 1
+            elif kind == "gpo_skipped":
+                try:
+                    self.gpo_skipped += max(0, int(value or 1))
+                except (TypeError, ValueError):
+                    self.gpo_skipped += 1
+            elif kind == "masked":
+                try:
+                    self.masked_values += max(0, int(value or 0))
+                except (TypeError, ValueError):
+                    pass
+            elif kind == "finding":
+                try:
+                    self.findings_count += max(0, int(value or 1))
+                except (TypeError, ValueError):
+                    self.findings_count += 1
+            elif kind == "artifact":
+                try:
+                    self.artifacts_count += max(0, int(value or 1))
+                except (TypeError, ValueError):
+                    self.artifacts_count += 1
+            elif kind == "phase" and value:
+                self.phase = str(value)
+            elif kind == "hosts_total":
+                try:
+                    self.hosts_total = max(0, int(value or 0))
+                except (TypeError, ValueError):
+                    pass
+            elif kind == "host_start":
+                self.current_host = str(value or "")
+            elif kind == "host_done":
+                self.hosts_done += 1
+                if self.hosts_total and self.hosts_done > self.hosts_total:
+                    self.hosts_total = self.hosts_done
+
+    @staticmethod
+    def _classify_event(channel: str, line: str) -> str:
+        low = line.lower()
+        if "★ hit" in low or ("finding(s)" in low and " 0 finding(s)" not in low) or "artifact " in low:
+            return "Finding"
+        if "pasteguard" in low or "masking" in low or "redact" in low:
+            return "Privacy"
+        if "skipped" in low or "prune " in low or "dedup" in low or "unreachable" in low:
+            return "Skipped"
+        if channel == "walk":
+            return "Walk"
+        if channel in ("ai", "reduce"):
+            return "AI"
+        return "System"
 
     def push(self, line: str) -> None:
         self.push_event("system", line)
@@ -110,11 +194,12 @@ class RunState:
         elapsed = int(time.time() - self.created)
         stamp = f"{elapsed // 60:02d}:{elapsed % 60:02d}"
         stamped = f"[{stamp}] {line}"
+        cat = self._classify_event(channel, line)
         with self.lock:
             self.lines.append(stamped)
             if len(self.lines) > 5000:
                 del self.lines[:1000]
-            self.events.append({"t": stamp, "ch": channel,
+            self.events.append({"t": stamp, "ch": channel, "cat": cat,
                                 "sh": share or "", "text": stamped})
             if len(self.events) > 5000:
                 del self.events[:1000]
@@ -153,6 +238,48 @@ class RunState:
             }
         else:
             context = self.context_override
+        with self.lock:
+            now_end = self.finished_at if self.finished_at is not None else time.time()
+            elapsed_s = max(0, int(now_end - self.created))
+            win_start = max(0, elapsed_s - 59)
+            rate_series = [self._rate_by_sec.get(sec, 0) for sec in range(win_start, elapsed_s + 1)]
+            masked_total = self.masked_values
+            if session is not None:
+                if session.masker is not None:
+                    try:
+                        masked_total = max(masked_total, sum(session.masker.summary().values()))
+                    except Exception:  # noqa: BLE001
+                        pass
+                masked_total = max(masked_total, int(session.redactions_applied or 0))
+            hosts_total = self.hosts_total or (len(session.allowed_hosts) if session else 0)
+            hosts_done = self.hosts_done
+            if self.status == "done" and hosts_total and hosts_done < hosts_total:
+                hosts_done = hosts_total
+            dashboard = {
+                "phase": "done" if self.status == "done" else self.phase,
+                "elapsed_s": elapsed_s,
+                "hosts_total": hosts_total,
+                "hosts_done": hosts_done,
+                "current_host": self.current_host,
+                "files_matched": self.matched_ext_files,
+                "files_analyzed": self.files_analyzed,
+                "files_skipped_ext": self.files_skipped_ext,
+                "gpo_skipped": self.gpo_skipped,
+                "dedup_hits": self.dedup_hits,
+                "masked_values": masked_total,
+                "findings_count": self.findings_count,
+                "artifacts_count": self.artifacts_count,
+                "rate_start_s": win_start,
+                "rate_series": rate_series,
+            }
+            scan_metrics = {
+                "matched_ext_files": self.matched_ext_files,
+                "ext_counts": dict(self.ext_counts),
+                "dedup_hits": self.dedup_hits,
+            }
+            lines_tail = self.lines[-300:]
+            events_tail = self.events[-400:]
+
         return {
             "id": self.id, "status": self.status, "created": self.created,
             "preset": self.preset, "target": self.target,
@@ -160,13 +287,10 @@ class RunState:
             "stoppable": True,
             "stopping": self.stopping,
             "resumable": self.resumable,
-            "scan_metrics": {
-                "matched_ext_files": self.matched_ext_files,
-                "ext_counts": dict(self.ext_counts),
-                "dedup_hits": self.dedup_hits,
-            },
-            "lines": self.lines[-300:],
-            "events": self.events[-400:],
+            "scan_metrics": scan_metrics,
+            "dashboard": dashboard,
+            "lines": lines_tail,
+            "events": events_tail,
             "report": self.report, "error": self.error,
             "report_html": self.report_html_path or None,
             "audit_path": self.audit_path,
@@ -329,6 +453,9 @@ def _execute_run(state: RunState) -> None:
             state.audit_path = summary["run_dir"]
             state.resumable = stopped
             state.stopping = False
+            state.findings_count = max(state.findings_count, len(summary["merged"]["credentials"]))
+            state.finished_at = time.time()
+            state.phase = "done" if not stopped else state.phase
             state.status = "stopped" if stopped else "done"
             return
 
@@ -363,6 +490,9 @@ def _execute_run(state: RunState) -> None:
             state.audit_path = summary["run_dir"]
             state.resumable = stopped
             state.stopping = False
+            state.findings_count = max(state.findings_count, len(summary["merged"]["credentials"]))
+            state.finished_at = time.time()
+            state.phase = "done" if not stopped else state.phase
             state.status = "stopped" if stopped else "done"
             return
 
@@ -393,6 +523,9 @@ def _execute_run(state: RunState) -> None:
             state.audit_path = summary["run_dir"]
             state.resumable = stopped
             state.stopping = False
+            state.findings_count = max(state.findings_count, len(summary["merged"]["credentials"]))
+            state.finished_at = time.time()
+            state.phase = "done" if not stopped else state.phase
             state.status = "stopped" if stopped else "done"
             return
 
@@ -418,12 +551,17 @@ def _execute_run(state: RunState) -> None:
             goal = FULL_PRESET
         if not goal:
             raise ValueError("no goal or preset given")
+        state.record_metric("phase", "analyze")
         state.report = loop.run(goal)
+        state.record_metric("phase", "report")
         state.report_html_path = _emit_report(loop, session, policy, audit, client,
                                               state.report)
+        state.finished_at = time.time()
+        state.phase = "done" if not loop.stop_requested else state.phase
         state.status = "stopped" if loop.stop_requested else "done"
     except Exception as exc:  # noqa: BLE001 — surface to the UI
         state.error = f"{type(exc).__name__}: {exc}"
+        state.finished_at = time.time()
         state.status = "error"
     finally:
         if state.session is not None:

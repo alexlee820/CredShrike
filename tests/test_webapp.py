@@ -718,3 +718,56 @@ def test_history_report_serving_and_traversal_block(tmp_path, client, monkeypatc
     assert client.get("/api/history/domain_20261216T010203Z/..%5Cindex.html").status_code in (400, 404)
     assert client.get("/api/history/other_dir/index.html").status_code == 400
 
+
+def test_dashboard_telemetry_and_event_categories():
+    """RunState tracks live phase, host/file/dedup/masking counters, rolling
+    rate_series, and structured activity categories for the Dashboard UI."""
+    st = webapp.RunState("dash01", {})
+    st.status = "running"
+    st.record_metric("phase", "discover")
+    st.record_metric("hosts_total", "4")
+    st.record_metric("host_start", "filesrv01.corp.local")
+    st.record_metric("phase", "analyze")
+    st.record_metric("matched", ".ps1")
+    st.record_metric("matched", ".xlsx")
+    st.record_metric("analyzed", "3")
+    st.record_metric("dedup", ".ps1")
+    st.record_metric("gpo_skipped", "2")
+    st.record_metric("skipped_ext", "5")
+    st.record_metric("masked", "7")
+    st.record_metric("finding", "2")
+    st.record_metric("artifact", "1")
+    st.record_metric("host_done", "filesrv01.corp.local")
+
+    st.push_event("ai", "★ HIT credential in deploy.ps1", share="IT")
+    st.push_event("system", "PasteGuard masked 7 values")
+    st.push_event("walk", "  ⋮ prune PolicyDefinitions — gpo_mode=smart", share="SYSVOL")
+    st.push_event("walk", "  ⋮ walk /IT", share="IT")
+    st.push_event("ai", "[ai] IT: request (3 files)", share="IT")
+
+    pub = st.public()
+    d = pub["dashboard"]
+    assert d["phase"] == "analyze"
+    assert d["hosts_total"] == 4 and d["hosts_done"] == 1
+    assert d["current_host"] == "filesrv01.corp.local"
+    assert d["files_matched"] == 2
+    assert d["files_analyzed"] == 4   # 3 analyzed + 1 dedup
+    assert d["dedup_hits"] == 1
+    assert d["gpo_skipped"] == 2
+    assert d["files_skipped_ext"] == 5
+    assert d["masked_values"] == 7
+    assert d["findings_count"] == 2 and d["artifacts_count"] == 1
+    assert isinstance(d["rate_series"], list) and sum(d["rate_series"]) == 4
+
+    cats = [e["cat"] for e in pub["events"]]
+    assert cats == ["Finding", "Privacy", "Skipped", "Walk", "AI"]
+
+
+def test_ui_dashboard_elements_present(client):
+    html = client.get("/").get_data(as_text=True)
+    for cid in ("hero", "meter", "arc", "phases", "rateGraph", "themeBtn",
+                "modalDialog", "setupSummaryPairs", "catFilter", "feedLines",
+                "kpiAnalyzed", "kpiSkipped", "kpiMasked", "kpiFindings"):
+        assert f'id="{cid}"' in html, cid
+
+
